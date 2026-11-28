@@ -93,11 +93,16 @@ func (t PDUType) fixedHeaderLen() int {
 	}
 }
 
-// The offsets in a link state PDU of the two fields RFC 5304 section 2
-// zeroes before authenticating it, as laid out in ISO 10589 clause 9.8.
+// The offsets of a link state PDU's fields after the common header and
+// the PDU length, as laid out in ISO 10589 clause 9.8. RFC 5304 section 2
+// zeroes the remaining lifetime and the checksum before authenticating
+// an LSP, and the checksum covers everything from the LSP ID to the end.
 const (
 	lspRemainingLifetimeOff = 10
+	lspIDOff                = 12
+	lspSequenceNumberOff    = 20
 	lspChecksumOff          = 24
+	lspFlagsOff             = 26
 )
 
 // pduLength returns the PDU length field of b, one PDU of type t whose

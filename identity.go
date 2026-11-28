@@ -18,6 +18,9 @@ func (s SystemID) String() string {
 	return fmt.Sprintf("%02x%02x.%02x%02x.%02x%02x", s[0], s[1], s[2], s[3], s[4], s[5])
 }
 
+// lspIDLen is the length of an LSPID's wire form.
+const lspIDLen = 8
+
 // An LSPID identifies one link state PDU: the SystemID of the instance
 // which originated it, the pseudonode octet naming a broadcast circuit's
 // Pseudonode or zero for the instance itself, and the fragment number.
@@ -38,6 +41,31 @@ type LSPID struct {
 // "0000.0000.0001.00-00".
 func (l LSPID) String() string {
 	return fmt.Sprintf("%s.%02x-%02x", l.SystemID, l.Pseudonode, l.Fragment)
+}
+
+// AppendBinary implements encoding.BinaryAppender, appending the eight
+// octet wire form of ISO 10589 clause 9.8: the SystemID, the pseudonode
+// octet, then the fragment number. It never returns an error: every LSPID
+// has a wire form, including the zero LSPID a sequence numbers PDU's
+// range may start from.
+func (l LSPID) AppendBinary(b []byte) ([]byte, error) {
+	b = append(b, l.SystemID[:]...)
+	return append(b, l.Pseudonode, l.Fragment), nil
+}
+
+// ParseLSPID parses the eight octet wire form of an LSPID from b, which
+// must be exactly that long. The zero LSPID parses, since a sequence
+// numbers PDU's range may start from it, and ParseLSP rejects it.
+func ParseLSPID(b []byte) (LSPID, error) {
+	if len(b) != lspIDLen {
+		return LSPID{}, fmt.Errorf("isis: LSP ID is %d octets, not %d", len(b), lspIDLen)
+	}
+
+	return LSPID{
+		SystemID:   SystemID(b[:6]),
+		Pseudonode: b[6],
+		Fragment:   b[7],
+	}, nil
 }
 
 // An SNPA, a subnetwork point of attachment, is a neighbor's link layer
@@ -89,9 +117,10 @@ func (l Level) String() string {
 }
 
 // A LevelSet is a set of Levels: the wire encoding of a hello's circuit
-// type field and of a link state PDU's IS type field. Level 1 is bit zero
-// and Level 2 is bit one, so a Circuit running both encodes as 3. Zero
-// means neither, which the wire reserves and no Circuit may use.
+// type field. A link state PDU's IS type field shares its two bits but
+// names the kind of system rather than a set, so it is an ISType. Level 1
+// is bit zero and Level 2 is bit one, so a Circuit running both encodes as
+// 3. Zero means neither, which the wire reserves and no Circuit may use.
 type LevelSet uint8
 
 // The LevelSet values ISO 10589 clause 9.5 assigns to the circuit type

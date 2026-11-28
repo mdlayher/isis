@@ -9,9 +9,10 @@ independent of IP. MIT Licensed.
 The package is built in layers. Each layer is usable without the ones above
 it:
 
-- The codec: the common `Header`, the `PointToPointHello`, the `TLVs` walk,
-  and the typed TLV constructors and parsers, such as `AreaAddressesTLV` and
-  `TLV.AreaAddresses`, with their binary encoding.
+- The codec: the common `Header`, the `PointToPointHello`, the `LSP` with its
+  Fletcher checksum and `ErrChecksum` for one which does not verify, the
+  `TLVs` walk, and the typed TLV constructors and parsers, such as
+  `AreaAddressesTLV` and `TLV.AreaAddresses`, with their binary encoding.
 - `Transport` carries PDUs between one Circuit and the link it attaches to,
   with `ErrDropped` for a frame an implementation discards or a read its
   link going down interrupts. `ListenEthernet` opens the Ethernet
@@ -49,9 +50,9 @@ another implementation:
 
 - Codec tests encode and parse a hello assembled octet by octet from
   ISO 10589 and the RFCs defining its TLVs, requiring a byte-for-byte round
-  trip.
-- Fuzz targets cover hello parsing, the TLV walk, the typed TLV parsers, and
-  the HMAC-MD5 digest.
+  trip, and decode an LSP captured from FRRouting, verifying its checksum.
+- Fuzz targets cover hello and LSP parsing, the TLV walk, the typed TLV
+  parsers, and the HMAC-MD5 digest.
 - `Transport` conformance tests run against an in-memory link, and the
   Ethernet packet filter runs in a software BPF machine.
 - An interoperability suite behind the `interop` build tag runs FRRouting's

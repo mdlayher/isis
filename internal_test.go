@@ -468,6 +468,120 @@ func Fuzz_hmacMD5(f *testing.F) {
 	})
 }
 
+func Test_fletcherSum(t *testing.T) {
+	t.Parallel()
+
+	// Each case's checksum field is the two octets at off, which
+	// fletcherSum takes as zero.
+	tests := []struct {
+		name string
+		b    []byte
+		off  int
+		want uint16
+	}{
+		{
+			// Both octets would be zero, and are written as 255.
+			name: "all zeros",
+			b:    make([]byte, 4),
+			off:  2,
+			want: 0xffff,
+		},
+		{
+			name: "checksum last",
+			b:    []byte{0x01, 0x02, 0x00, 0x00},
+			off:  2,
+			want: 0xf804,
+		},
+		{
+			name: "checksum first",
+			b:    []byte{0x00, 0x00, 0x05},
+			want: 0x05f5,
+		},
+		{
+			name: "octets at off are ignored",
+			b:    []byte{0x01, 0x02, 0xaa, 0xbb},
+			off:  2,
+			want: 0xf804,
+		},
+		{
+			// FRR's LSP from its ID onward, the checksum 12 octets in.
+			name: "FRR's LSP",
+			b:    hexFixture(t, "testdata/frr-l2-lsp.hex")[lspIDOff:],
+			off:  lspChecksumOff - lspIDOff,
+			want: 0x3d3b,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := fletcherSum(tt.b, tt.off); got != tt.want {
+				t.Fatalf("unexpected checksum: want %#04x, got %#04x", tt.want, got)
+			}
+
+			// Written in place, the checksum verifies.
+			b := bytes.Clone(tt.b)
+			binary.BigEndian.PutUint16(b[tt.off:], tt.want)
+			if !fletcherValid(b, tt.off) {
+				t.Fatalf("checksum %#04x written at %d does not verify: %x", tt.want, tt.off, b)
+			}
+		})
+	}
+}
+
+func Test_fletcherValid(t *testing.T) {
+	t.Parallel()
+
+	// Each case's checksum is its last two octets.
+	tests := []struct {
+		name string
+		b    []byte
+		ok   bool
+	}{
+		{
+			name: "a checksum which verifies",
+			b:    []byte{0x01, 0x02, 0xf8, 0x04},
+			ok:   true,
+		},
+		{
+			name: "a checksum written as 255s",
+			b:    []byte{0x00, 0x00, 0xff, 0xff},
+			ok:   true,
+		},
+		{
+			// Both sums are zero modulo 255, as they are for 0xffff, but
+			// a computed octet is never zero.
+			name: "one zero octet",
+			b:    []byte{0x00, 0x00, 0xff, 0x00},
+		},
+		{
+			// ISO 8473 Annex C.4 reads this as no checksum, which an LSP
+			// may not send, even over data whose sums are both zero.
+			name: "a zero checksum",
+			b:    []byte{0x00, 0x00, 0x00, 0x00},
+		},
+		{
+			name: "a checksum off by one",
+			b:    []byte{0x01, 0x02, 0xf8, 0x05},
+		},
+		{
+			name: "a data octet off by one",
+			b:    []byte{0x01, 0x03, 0xf8, 0x04},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := fletcherValid(tt.b, len(tt.b)-2); got != tt.ok {
+				t.Fatalf("unexpected validity of %x: want %v, got %v", tt.b, tt.ok, got)
+			}
+		})
+	}
+}
+
 // pad returns b extended with zero octets to n octets.
 func pad(b []byte, n int) []byte {
 	return append(b, make([]byte, n-len(b))...)
@@ -496,14 +610,21 @@ const frrMD5Key = "hunter2"
 func frrMD5Hello(t testing.TB) []byte {
 	t.Helper()
 
-	s, err := os.ReadFile("testdata/frr-p2p-hello-md5-hunter2.hex")
+	return hexFixture(t, "testdata/frr-p2p-hello-md5-hunter2.hex")
+}
+
+// hexFixture returns the capture stored as hexadecimal in the named file.
+func hexFixture(tb testing.TB, name string) []byte {
+	tb.Helper()
+
+	s, err := os.ReadFile(name)
 	if err != nil {
-		t.Fatalf("failed to read capture: %v", err)
+		tb.Fatalf("failed to read capture: %v", err)
 	}
 
 	b, err := hex.DecodeString(strings.TrimSpace(string(s)))
 	if err != nil {
-		t.Fatalf("failed to decode capture: %v", err)
+		tb.Fatalf("failed to decode capture: %v", err)
 	}
 
 	return b
