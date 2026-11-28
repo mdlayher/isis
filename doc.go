@@ -23,6 +23,11 @@
 //     it receives with the RFC 5304 HMAC-MD5 authentication TLV. A
 //     caller's liveness check reports through [Circuit.SetUsable], and an
 //     unusable neighbor takes the adjacency Down.
+//   - [Instance] runs one system's Circuits on one goroutine, every one
+//     sharing its [Identity]. [Instance.AddCircuit] requires each
+//     Circuit's levels to fall within the Instance's and its circuit IDs
+//     and [Transport] to be unique among them. One Circuit's Transport
+//     failure ends the Instance.
 //
 // This package has no daemon and computes no routes on its own. A caller
 // owns the forwarding table, liveness, and policy, and gates them on the
@@ -32,11 +37,11 @@
 //
 // The acronyms this package uses, spelled out once each:
 //
-//   - DIS: designated intermediate system, the instance elected on a
+//   - DIS: designated intermediate system, the Instance elected on a
 //     broadcast link to speak for the link as a whole.
 //   - IGP: interior gateway protocol, a routing protocol which runs within
 //     one routing domain. IS-IS is one.
-//   - NET: network entity title, the NSAP which names an instance itself
+//   - NET: network entity title, the NSAP which names an Instance itself
 //     rather than a service on it. [ParseNET] parses one.
 //   - NSAP: network service access point, the ISO 8348 address of up to 20
 //     octets from which an [AreaAddress] and a [SystemID] are drawn.

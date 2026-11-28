@@ -25,6 +25,10 @@ it:
   receives with the [RFC 5304](https://www.rfc-editor.org/rfc/rfc5304)
   HMAC-MD5 authentication TLV. A caller's liveness check reports through
   `Circuit.SetUsable`, and an unusable neighbor takes the adjacency Down.
+- `Instance` runs one system's Circuits on one goroutine, every one sharing
+  its `Identity`. `Instance.AddCircuit` requires each Circuit's levels to
+  fall within the Instance's and its circuit IDs and `Transport` to be
+  unique among them. One Circuit's Transport failure ends the Instance.
 
 ## Scope
 
@@ -34,7 +38,7 @@ adjacency events a `Circuit` reports.
 
 ## Platform support
 
-The codec, `Transport`, and `Circuit` layers are portable Go.
+The codec, `Transport`, `Circuit`, and `Instance` layers are portable Go.
 `ListenEthernet`, the Ethernet packet socket, is only supported on Linux;
 elsewhere, it returns an error which wraps `errors.ErrUnsupported`.
 

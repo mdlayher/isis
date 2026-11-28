@@ -84,16 +84,14 @@ type adjEvent struct {
 	Event   isis.AdjacencyEvent
 }
 
-// A node is one Circuit under test, with the channels its hooks feed and
-// the goroutine its Run occupies, which wg tracks and stop joins.
+// A node is one Circuit under test, with the channels its hooks feed and,
+// for a Circuit running on its own, the runner its Run occupies.
 type node struct {
-	c      *isis.Circuit
-	tr     *memTransport
-	adjC   chan adjEvent
-	pduC   chan tapEvent
-	runC   chan error
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	c    *isis.Circuit
+	tr   *memTransport
+	adjC chan adjEvent
+	pduC chan tapEvent
+	runner
 }
 
 // newPair builds two nodes joined by one in-memory link, each overriding
@@ -120,11 +118,25 @@ func newPair(t *testing.T, ca, cb *isis.CircuitConfig) (a, b *node) {
 func newNode(t *testing.T, tr *memTransport, cfg isis.CircuitConfig) *node {
 	t.Helper()
 
+	n := hookNode(tr, &cfg)
+	c, err := isis.NewCircuit(tr, cfg)
+	if err != nil {
+		t.Fatalf("failed to build circuit: %v", err)
+	}
+
+	n.c = c
+	n.start(t, c.Run)
+
+	return n
+}
+
+// hookNode returns a node over tr with no Circuit yet, pointing cfg's
+// hooks at the node's channels.
+func hookNode(tr *memTransport, cfg *isis.CircuitConfig) *node {
 	n := &node{
 		tr:   tr,
 		adjC: make(chan adjEvent, 64),
 		pduC: make(chan tapEvent, 256),
-		runC: make(chan error, 1),
 	}
 
 	// Every adjacency event is kept: a test which misses one would pass
@@ -148,37 +160,43 @@ func newNode(t *testing.T, tr *memTransport, cfg isis.CircuitConfig) *node {
 		}
 	}
 
-	c, err := isis.NewCircuit(tr, cfg)
-	if err != nil {
-		t.Fatalf("failed to build circuit: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	n.c, n.cancel = c, cancel
-	n.wg.Go(func() { n.runC <- c.Run(ctx) })
-
 	return n
 }
 
-// stop cancels the node and waits for Run to return, which closes its
-// Transport, requiring the error a cancellation returns.
-func (n *node) stop(t *testing.T) {
+// A runner is one Run under test, a Circuit's or an Instance's, and the
+// goroutine it occupies, which wg tracks and stop joins.
+type runner struct {
+	runC   chan error
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// start runs run on a goroutine of the runner's own until stop cancels it.
+func (r *runner) start(t *testing.T, run func(ctx context.Context) error) {
+	ctx, cancel := context.WithCancel(t.Context())
+	r.runC, r.cancel = make(chan error, 1), cancel
+	r.wg.Go(func() { r.runC <- run(ctx) })
+}
+
+// stop cancels the runner and waits for Run to return, which closes its
+// Transports, requiring the error a cancellation returns.
+func (r *runner) stop(t *testing.T) {
 	t.Helper()
 
-	n.cancel()
-	if err := n.wait(t); !errors.Is(err, context.Canceled) {
+	r.cancel()
+	if err := r.wait(t); !errors.Is(err, context.Canceled) {
 		t.Fatalf("unexpected run error: %v", err)
 	}
 }
 
 // wait waits for Run to return and its goroutine to exit, and returns
 // Run's error.
-func (n *node) wait(t *testing.T) error {
+func (r *runner) wait(t *testing.T) error {
 	t.Helper()
 
 	select {
-	case err := <-n.runC:
-		n.wg.Wait()
+	case err := <-r.runC:
+		r.wg.Wait()
 		return err
 	case <-time.After(timeout):
 		t.Fatal("timed out waiting for run to return")
@@ -417,4 +435,89 @@ func newAuthPair(t *testing.T, keyA, keyB []byte) (a, b *node) {
 	}
 
 	return newPair(t, &cfgA, &cfgB)
+}
+
+// endC is the far end of an Instance rig's second link, a system of its
+// own, as endB is of its first.
+var endC = end{
+	sys: isis.SystemID{0, 0, 0, 0, 0, 3},
+	v4:  netip.MustParseAddr("192.0.2.3"),
+	v6:  netip.MustParseAddr("fe80::c"),
+	id:  0x0c,
+}
+
+// newInstance builds an Instance with endA's identity, running Level 2.
+func newInstance(t *testing.T) *isis.Instance {
+	t.Helper()
+
+	i, err := isis.NewInstance(isis.InstanceConfig{
+		SystemID:      endA.sys,
+		AreaAddresses: []isis.AreaAddress{mustAreaAddress(t, []byte{0x49, 0x00, 0x01})},
+		Levels:        isis.Level2Only,
+	})
+	if err != nil {
+		t.Fatalf("failed to build instance: %v", err)
+	}
+
+	return i
+}
+
+// managedConfig is e's Circuit configuration for a Circuit added to an
+// Instance, which leaves the identity to the Instance.
+func managedConfig(t *testing.T, e end) isis.CircuitConfig {
+	t.Helper()
+
+	cfg := circuitConfig(t, e)
+	cfg.Identity = isis.Identity{}
+
+	return cfg
+}
+
+// An instanceRig is an Instance under test as endA, with one Circuit per
+// link in local and each link's far end, a standalone node, at the same
+// index in far.
+type instanceRig struct {
+	i          *isis.Instance
+	local, far []*node
+	runner
+}
+
+// newInstanceRig builds an Instance with one Circuit over an in-memory
+// link to each far end and runs it. The kth Circuit's circuit IDs are
+// endA's plus k, so they are unique on the Instance.
+func newInstanceRig(t *testing.T, fars ...end) *instanceRig {
+	t.Helper()
+
+	r := &instanceRig{i: newInstance(t)}
+	for k, e := range fars {
+		trA, trF := memLink(snpaA, snpaB, linkPDULength)
+
+		local := endA
+		local.id += uint32(k)
+
+		cfg := managedConfig(t, local)
+		n := hookNode(trA, &cfg)
+
+		c, err := r.i.AddCircuit(trA, cfg)
+		if err != nil {
+			t.Fatalf("failed to add circuit: %v", err)
+		}
+
+		n.c = c
+		r.local = append(r.local, n)
+		r.far = append(r.far, newNode(t, trF, circuitConfig(t, e)))
+	}
+
+	r.start(t, r.i.Run)
+
+	return r
+}
+
+// stopFar stops every far end.
+func (r *instanceRig) stopFar(t *testing.T) {
+	t.Helper()
+
+	for _, n := range r.far {
+		n.stop(t)
+	}
 }

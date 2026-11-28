@@ -15,7 +15,7 @@ shape is a subset shipped early, never an assumption baked in.
 
 A term is capitalized in prose, here and in Go doc comments, only when it
 names an exported identifier in this package, such as Circuit or
-Transport. Every other term, such as instance or neighbor, is lowercase,
+Transport. Every other term, such as adjacency or neighbor, is lowercase,
 so a capitalized word always points at a type. Entry headings below are
 the exception.
 
@@ -27,21 +27,22 @@ it runs, and the circuits it owns.
 _Avoid_: router, process, IS, area
 
 **System ID**:
-The six octet identifier unique to one instance within the routing
+The six octet identifier unique to one Instance within the routing
 domain. Not an address, and not derived from one.
 
 **Area address**:
-The variable length prefix of an instance's NSAP that names its area. A
+The variable length prefix of an Instance's NSAP that names its area. A
 Level 1 adjacency requires one in common; a Level 2 adjacency does not.
 
 **Circuit**:
-One instance's attachment to a single link, owning that link's hellos,
-its adjacencies, and its flooding flags. Broadcast or point to point.
+One Instance's attachment to a single link, owning that link's hellos,
+its adjacencies, and its flooding flags. Broadcast or point to point. It
+runs a subset of its Instance's levels.
 _Avoid_: interface, link, port
 
 **Link**:
 The medium one or more Circuits attach to, point to point or broadcast:
-ISO 10589's subnetwork. Each instance on a link attaches through a
+ISO 10589's subnetwork. Each Instance on a link attaches through a
 Circuit of its own, over a Transport.
 _Avoid_: subnetwork, segment, wire
 
@@ -57,11 +58,11 @@ through Up, with a level and a topology set of its own.
 _Avoid_: session, peering
 
 **Neighbor**:
-The remote instance reached through an adjacency, named by its system ID.
+The remote Instance reached through an adjacency, named by its system ID.
 _Avoid_: peer
 
 **SNPA**:
-A neighbor's link layer address on a Circuit: the destination an instance
+A neighbor's link layer address on a Circuit: the destination an Instance
 puts on a frame.
 _Avoid_: MAC address
 
@@ -73,13 +74,13 @@ areas.
 ### The link-state database
 
 **LSP**:
-One link-state PDU: what an instance originates to describe itself, and
-what it floods unchanged on behalf of every other instance. Fragments of
+One link-state PDU: what an Instance originates to describe itself, and
+what it floods unchanged on behalf of every other Instance. Fragments of
 one origin share a system ID and differ by fragment number.
 _Avoid_: LSA, advertisement, update
 
 **LSDB**:
-Every LSP an instance holds for one Level, and the sole input to that
+Every LSP an Instance holds for one Level, and the sole input to that
 Level's route computation.
 _Avoid_: RIB, table
 
@@ -89,17 +90,17 @@ computed result. Topology 0 carries IPv4 and topology 2 carries IPv6.
 _Avoid_: address family, AFI
 
 **Pseudonode**:
-The virtual instance that stands in for a broadcast link in the LSDB,
+The virtual system that stands in for a broadcast link in the LSDB,
 so the link costs one vertex instead of an edge between every pair of
 routers on it. Its LSP is originated by that link's DIS.
 
 **DIS**:
-The instance elected on a broadcast link to originate that link's
+The Instance elected on a broadcast link to originate that link's
 pseudonode LSP and to send the link's periodic CSNPs.
 _Avoid_: designated router, DR
 
 **Overload**:
-The condition an instance advertises when its LSDB is incomplete. Others
+The condition an Instance advertises when its LSDB is incomplete. Others
 stop routing transit traffic through it while still reaching the prefixes
 it originates.
 

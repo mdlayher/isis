@@ -119,10 +119,10 @@ func (m PaddingMode) String() string {
 	}
 }
 
-// A CircuitConfig configures a Circuit. SystemID, AreaAddresses, Levels,
-// and Type are required and every other field has a default or is
-// optional. Configuration is immutable once the Circuit is built.
-type CircuitConfig struct {
+// An Identity is what names one system to its neighbors: its system ID
+// and the area addresses it claims. An Instance and the Circuits it
+// owns share one.
+type Identity struct {
 	// SystemID is this system's six octet identifier, unique in the
 	// routing domain. It must be nonzero.
 	SystemID SystemID
@@ -132,6 +132,29 @@ type CircuitConfig struct {
 	// compares them on every received hello even where Level 2 makes the
 	// comparison moot.
 	AreaAddresses []AreaAddress
+}
+
+// validate reports whether the Identity names a system: a nonzero system
+// ID and at least one area address.
+func (id Identity) validate() error {
+	if id.SystemID == (SystemID{}) {
+		return errors.New("isis: system ID must be nonzero")
+	}
+
+	if len(id.AreaAddresses) == 0 {
+		return errors.New("isis: at least one area address is required")
+	}
+
+	return nil
+}
+
+// A CircuitConfig configures a Circuit. Identity, Levels, and Type are
+// required and every other field has a default or is optional.
+// Configuration is immutable once the Circuit is built.
+type CircuitConfig struct {
+	// Identity names this system. A Circuit added to an Instance leaves it
+	// unset and takes the Instance's.
+	Identity
 
 	// Levels is the set of levels the Circuit runs. It is required.
 	Levels LevelSet
@@ -195,11 +218,11 @@ type CircuitConfig struct {
 	// carries the neighbor's interface addresses so the caller has the
 	// endpoints to dial.
 	//
-	// The hook runs on the goroutine running Run and must return
-	// promptly: a stalled hook stalls the Circuit's hellos and its
-	// adjacency's holding timer. A hook which must block does that work
-	// on a new goroutine. c names the Circuit which fired, so one hook
-	// function may serve many.
+	// The hook runs on the goroutine running the Circuit, its own Run or
+	// its Instance's, and must return promptly: a stalled hook stalls the
+	// Circuit's hellos and its adjacency's holding timer. A hook which must
+	// block does that work on a new goroutine. c names the Circuit which
+	// fired, so one hook function may serve many.
 	OnAdjacency func(c *Circuit, e AdjacencyEvent)
 
 	// OnPDU, if set, observes every PDU in both directions, for audit and
@@ -228,22 +251,25 @@ type usableReport struct {
 // link's hellos over its Transport, forms one adjacency with its neighbor
 // and reports its state changes to CircuitConfig.OnAdjacency, and reports
 // every PDU in both directions to CircuitConfig.OnPDU. NewCircuit builds
-// one and Run runs it.
+// one and Run runs it, or Instance.AddCircuit builds one which the
+// Instance runs.
 //
 // The fields SetUsable reaches are guarded for any goroutine, a hook
-// included. Every other field is owned by the goroutine running Run, so a
-// hook touches a Circuit only through SetUsable or by comparing its
-// identity.
+// included. Every other field is owned by the goroutine running the
+// Circuit, so a hook touches a Circuit only through SetUsable or by
+// comparing its identity.
 type Circuit struct {
 	t       Transport
 	cfg     CircuitConfig
 	log     *slog.Logger
 	started atomic.Bool
 
-	// usable holds SetUsable reports until the goroutine running Run
-	// drains them. usableMu guards it, because SetUsable is called from
-	// any goroutine. usableC, with capacity one, wakes Run, and one
-	// pending wakeup drains every report queued before it.
+	// usable holds SetUsable reports until the goroutine running the
+	// Circuit drains them. usableMu guards it, because SetUsable is called
+	// from any goroutine. usableC, with capacity one, wakes that goroutine,
+	// and one pending wakeup drains every report queued before it. Its
+	// owner supplies it: the Circuit's own, or its Instance's, which every
+	// Circuit of the Instance shares.
 	usableMu sync.Mutex
 	usable   []usableReport
 	usableC  chan struct{}
@@ -273,16 +299,18 @@ type Circuit struct {
 // Nothing runs until Run, and ownership of t passes only when Run is
 // called: a caller which never reaches Run closes t itself.
 func NewCircuit(t Transport, c CircuitConfig) (*Circuit, error) {
+	return newCircuit(t, c, make(chan struct{}, 1))
+}
+
+// newCircuit is NewCircuit with the wakeup channel SetUsable signals
+// supplied by the Circuit's owner.
+func newCircuit(t Transport, c CircuitConfig, usableC chan struct{}) (*Circuit, error) {
 	if t == nil {
 		return nil, errors.New("isis: a circuit needs a transport")
 	}
 
-	if c.SystemID == (SystemID{}) {
-		return nil, errors.New("isis: system ID must be nonzero")
-	}
-
-	if len(c.AreaAddresses) == 0 {
-		return nil, errors.New("isis: at least one area address is required")
+	if err := c.Identity.validate(); err != nil {
+		return nil, err
 	}
 
 	if c.Levels == 0 {
@@ -371,7 +399,7 @@ func NewCircuit(t Transport, c CircuitConfig) (*Circuit, error) {
 		t:       t,
 		cfg:     c,
 		log:     log.With("system_id", c.SystemID.String(), "circuit", c.LocalCircuitID),
-		usableC: make(chan struct{}, 1),
+		usableC: usableC,
 	}
 
 	// Build and prove the hello the Circuit sends, so a bad configuration
@@ -513,10 +541,9 @@ func (c *Circuit) Run(ctx context.Context) error {
 	defer t.Stop()
 
 	for {
-		var (
-			p        receivedPDU
-			received bool
-		)
+		// p stays the zero value, which names no Circuit, unless a PDU
+		// woke the loop.
+		var p receivedPDU
 
 		select {
 		case <-egctx.Done():
@@ -535,9 +562,8 @@ func (c *Circuit) Run(ctx context.Context) error {
 		case <-t.C:
 			// Next tick.
 		case <-c.usableC:
-			// A liveness report, which applyUsable drains below.
+			// A liveness report, which step drains below.
 		case p = <-pduC:
-			received = true
 		}
 
 		// The clock is read once per wakeup, so what receive records, what
@@ -545,16 +571,7 @@ func (c *Circuit) Run(ctx context.Context) error {
 		// name the same instant. Whatever woke the Circuit, anything due
 		// runs before it sleeps again.
 		now = time.Now()
-
-		// Liveness reports apply before the PDU, so each judges the
-		// adjacency its caller saw rather than one the PDU has just
-		// brought Up.
-		c.applyUsable(now)
-		if received {
-			c.receive(ctx, now, p)
-		}
-
-		c.runDue(ctx, now)
+		c.step(ctx, now, p)
 		t.Reset(c.nextDeadline().Sub(now))
 	}
 }
@@ -572,8 +589,8 @@ func (c *Circuit) Run(ctx context.Context) error {
 // ignored.
 //
 // SetUsable never blocks and is safe from any goroutine, a hook included.
-// The report applies on the goroutine running Run when it next wakes; a
-// report made after Run has returned is never applied.
+// The report applies on the goroutine running the Circuit when it next
+// wakes; a report made after that Run has returned is never applied.
 func (c *Circuit) SetUsable(neighbor SystemID, usable bool) {
 	c.usableMu.Lock()
 	c.usable = append(c.usable, usableReport{
@@ -589,8 +606,11 @@ func (c *Circuit) SetUsable(neighbor SystemID, usable bool) {
 	}
 }
 
-// A receivedPDU is one PDU the reader handed to the goroutine running Run.
+// A receivedPDU is one PDU a reader handed to the goroutine running its
+// Circuit, tagged with that Circuit so one channel can carry the PDUs of
+// many.
 type receivedPDU struct {
+	c   *Circuit
 	src SNPA
 	pdu []byte
 }
@@ -623,19 +643,40 @@ func (c *Circuit) read(ctx context.Context, pduC chan<- receivedPDU) error {
 		}
 
 		// A parsed PDU's TLV values alias these octets and the goroutine
-		// running Run holds them past the next read, so each PDU is copied
-		// out of the reused buffer.
+		// running the Circuit holds them past the next read, so each PDU is
+		// copied out of the reused buffer.
+		p := receivedPDU{
+			c:   c,
+			src: src,
+			pdu: bytes.Clone(buf[:n]),
+		}
+
 		select {
-		case pduC <- receivedPDU{src: src, pdu: bytes.Clone(buf[:n])}:
+		case pduC <- p:
 		case <-ctx.Done():
 			return nil
 		}
 	}
 }
 
-// The core of a Circuit is applyUsable, receive, runDue, nextDeadline, and
-// shutdown. None of them starts a goroutine or waits on a read, so one
-// goroutine can drive any number of Circuits through them: Run drives one.
+// The core of a Circuit is step, nextDeadline, and shutdown, with step
+// built from applyUsable, receive, and runDue. None of them starts a
+// goroutine or waits on a read, so one goroutine can drive any number of
+// Circuits through them: Run drives one, and Instance.Run drives many.
+
+// step runs one wakeup of the Circuit at time now: the liveness reports
+// SetUsable queued, then p if it came from this Circuit's reader, then
+// whatever has come due.
+func (c *Circuit) step(ctx context.Context, now time.Time, p receivedPDU) {
+	// Liveness reports apply before the PDU, so each judges the adjacency
+	// its caller saw rather than one the PDU has just brought Up.
+	c.applyUsable(now)
+	if p.c == c {
+		c.receive(ctx, now, p)
+	}
+
+	c.runDue(ctx, now)
+}
 
 // applyUsable drains the reports SetUsable queued and applies each in
 // order at time now: an unusable neighbor with which the Circuit holds an
