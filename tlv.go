@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"net/netip"
+	"time"
 )
 
 // maxTLVValueLen is the longest value a TLV can carry: its length field
@@ -144,6 +145,31 @@ func TLVs(b []byte) iter.Seq2[TLV, error] {
 			b = b[2+n:]
 		}
 	}
+}
+
+// parseTLVs walks b, a PDU's variable length part, as TLVs does, and
+// returns its TLVs in wire order, or nil when it holds none. The first
+// walk validates and counts, so the slice is allocated once.
+func parseTLVs(b []byte) ([]TLV, error) {
+	var count int
+	for _, err := range TLVs(b) {
+		if err != nil {
+			return nil, err
+		}
+
+		count++
+	}
+
+	if count == 0 {
+		return nil, nil
+	}
+
+	tlvs := make([]TLV, 0, count)
+	for tlv := range TLVs(b) {
+		tlvs = append(tlvs, tlv)
+	}
+
+	return tlvs, nil
 }
 
 // expect reports an error unless t carries the code point want.
@@ -484,6 +510,110 @@ func (t TLV) ThreeWayAdjacency() (ThreeWayAdjacency, error) {
 	}
 
 	return a, nil
+}
+
+const (
+	// lspEntryLen is the length of one LSP entry on the wire: the
+	// remaining lifetime, the LSP ID, the sequence number, and the
+	// checksum.
+	lspEntryLen = 2 + lspIDLen + 4 + 2
+
+	// maxLSPEntries is how many LSP entries one TLV holds.
+	maxLSPEntries = maxTLVValueLen / lspEntryLen
+)
+
+// An LSPEntry is one entry of the LSP entries TLV, code 9, described in
+// ISO 10589 clause 9.10: a summary of one LSP, which a sequence numbers
+// PDU lists to describe or request it. Its fields are the ones of the
+// LSP it summarizes, and a zero SequenceNumber, Checksum, or
+// RemainingLifetime is legal: a request for an LSP the sender does not
+// hold carries zeros in place of what it lacks.
+type LSPEntry struct {
+	// RemainingLifetime is the LSP's remaining lifetime. The wire carries
+	// whole seconds in 16 bits, so it must be a whole number of seconds
+	// from 0 to 65535.
+	RemainingLifetime time.Duration
+
+	// ID identifies the LSP. Its SystemID must be nonzero.
+	ID LSPID
+
+	// SequenceNumber is the LSP's sequence number.
+	SequenceNumber uint32
+
+	// Checksum is the LSP's checksum.
+	Checksum uint16
+}
+
+// LSPEntriesTLV builds the LSP entries TLV, code 9, described in ISO
+// 10589 clause 9.10, with the entries in the order given. One TLV holds
+// at most 15 entries, and more is an error: a caller with more builds a
+// TLV from each run of 15, as a sequence numbers PDU carries as many of
+// these TLVs as it needs.
+func LSPEntriesTLV(es []LSPEntry) (TLV, error) {
+	if len(es) > maxLSPEntries {
+		return TLV{}, fmt.Errorf("isis: %d LSP entries need %d octets, over the wire's %d", len(es), lspEntryLen*len(es), maxTLVValueLen)
+	}
+
+	v := make([]byte, 0, lspEntryLen*len(es))
+	for _, e := range es {
+		if err := checkRemainingLifetime(e.RemainingLifetime); err != nil {
+			return TLV{}, err
+		}
+
+		if e.ID.SystemID == (SystemID{}) {
+			return TLV{}, errors.New("isis: LSP entry system ID must be nonzero")
+		}
+
+		v = binary.BigEndian.AppendUint16(v, uint16(e.RemainingLifetime/time.Second))
+
+		var err error
+		if v, err = e.ID.AppendBinary(v); err != nil {
+			return TLV{}, err
+		}
+
+		v = binary.BigEndian.AppendUint32(v, e.SequenceNumber)
+		v = binary.BigEndian.AppendUint16(v, e.Checksum)
+	}
+
+	return TLV{
+		Type:  TLVLSPEntries,
+		Value: v,
+	}, nil
+}
+
+// LSPEntries parses t, which must be the LSP entries TLV, code 9, and
+// returns its entries in wire order. The value must be a whole number of
+// 16 octet entries, and an entry naming the zero system ID describes no
+// LSP and is an error.
+func (t TLV) LSPEntries() ([]LSPEntry, error) {
+	if err := t.expect(TLVLSPEntries); err != nil {
+		return nil, err
+	}
+
+	if len(t.Value)%lspEntryLen != 0 {
+		return nil, fmt.Errorf("isis: %s is %d octets, not a whole number of %d octet entries", t.Type, len(t.Value), lspEntryLen)
+	}
+
+	es := make([]LSPEntry, 0, len(t.Value)/lspEntryLen)
+	for b := t.Value; len(b) > 0; b = b[lspEntryLen:] {
+		id, err := ParseLSPID(b[2 : 2+lspIDLen])
+		if err != nil {
+			return nil, err
+		}
+
+		if id.SystemID == (SystemID{}) {
+			return nil, errors.New("isis: LSP entry system ID must be nonzero")
+		}
+
+		es = append(es, LSPEntry{
+			RemainingLifetime: time.Duration(binary.BigEndian.Uint16(b[0:2])) * time.Second,
+			ID:                id,
+			SequenceNumber:    binary.BigEndian.Uint32(b[2+lspIDLen:]),
+			Checksum:          binary.BigEndian.Uint16(b[2+lspIDLen+4:]),
+		})
+	}
+
+	return es, nil
 }
 
 // appendPadding appends padding TLVs, code 8, to b until it is n octets

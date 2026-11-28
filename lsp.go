@@ -155,8 +155,8 @@ func (l *LSP) AppendBinary(b []byte) ([]byte, error) {
 		return nil, fmt.Errorf("isis: LSP level %d is neither Level 1 nor Level 2", uint8(l.Level))
 	}
 
-	if l.RemainingLifetime < 0 || l.RemainingLifetime%time.Second != 0 || l.RemainingLifetime/time.Second > math.MaxUint16 {
-		return nil, fmt.Errorf("isis: remaining lifetime must be 0 to %d whole seconds: %s", math.MaxUint16, l.RemainingLifetime)
+	if err := checkRemainingLifetime(l.RemainingLifetime); err != nil {
+		return nil, err
 	}
 
 	if l.ID.SystemID == (SystemID{}) {
@@ -265,27 +265,22 @@ func ParseLSP(b []byte) (*LSP, error) {
 	l.SequenceNumber = binary.BigEndian.Uint32(b[lspSequenceNumberOff:])
 	l.Flags = LSPFlags(b[lspFlagsOff])
 
-	// The first walk validates and counts, so the slice is allocated once.
-	// An LSP without TLVs leaves it nil.
-	tlvs := b[hdr.Type.fixedHeaderLen():]
-
-	var count int
-	for _, err := range TLVs(tlvs) {
-		if err != nil {
-			return nil, err
-		}
-
-		count++
-	}
-
-	if count > 0 {
-		l.TLVs = make([]TLV, 0, count)
-		for tlv := range TLVs(tlvs) {
-			l.TLVs = append(l.TLVs, tlv)
-		}
+	if l.TLVs, err = parseTLVs(b[hdr.Type.fixedHeaderLen():]); err != nil {
+		return nil, err
 	}
 
 	return l, nil
+}
+
+// checkRemainingLifetime reports an error unless d fits the wire's
+// remaining lifetime field, whole seconds in 16 bits, as an LSP and an
+// LSP entry both carry it.
+func checkRemainingLifetime(d time.Duration) error {
+	if d < 0 || d%time.Second != 0 || d/time.Second > math.MaxUint16 {
+		return fmt.Errorf("isis: remaining lifetime must be 0 to %d whole seconds: %s", math.MaxUint16, d)
+	}
+
+	return nil
 }
 
 // fletcherSum returns the ISO 8473 Fletcher checksum of b which, written

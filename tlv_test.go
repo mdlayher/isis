@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/mdlayher/isis"
 )
@@ -353,6 +354,59 @@ func TestTLVRoundTrip(t *testing.T) {
 			parse: func(tlv isis.TLV) (any, error) { return tlv.ThreeWayAdjacency() },
 			want:  isis.ThreeWayAdjacency{State: isis.ThreeWayUp},
 		},
+		{
+			// The second entry is a request: a sender which holds no such
+			// LSP lists it with zeros for what it lacks.
+			name: "LSP entries",
+			build: func() (isis.TLV, error) {
+				return isis.LSPEntriesTLV([]isis.LSPEntry{
+					{
+						RemainingLifetime: 1200 * time.Second,
+						ID: isis.LSPID{
+							SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+							Fragment: 1,
+						},
+						SequenceNumber: 7,
+						Checksum:       0xbeef,
+					},
+					{
+						ID: isis.LSPID{
+							SystemID:   isis.SystemID{0, 0, 0, 0, 0, 2},
+							Pseudonode: 3,
+						},
+					},
+				})
+			},
+			wire: []byte{
+				0x09, 0x20,
+				0x04, 0xb0,
+				0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+				0x00, 0x00, 0x00, 0x07,
+				0xbe, 0xef,
+				0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00,
+				0x00, 0x00, 0x00, 0x00,
+				0x00, 0x00,
+			},
+			parse: func(tlv isis.TLV) (any, error) { return tlv.LSPEntries() },
+			want: []isis.LSPEntry{
+				{
+					RemainingLifetime: 1200 * time.Second,
+					ID: isis.LSPID{
+						SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+						Fragment: 1,
+					},
+					SequenceNumber: 7,
+					Checksum:       0xbeef,
+				},
+				{
+					ID: isis.LSPID{
+						SystemID:   isis.SystemID{0, 0, 0, 0, 0, 2},
+						Pseudonode: 3,
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -581,6 +635,48 @@ func TestTLVBuildRejects(t *testing.T) {
 			},
 			err: "isis: neighbor extended local circuit ID 11 has no neighbor system ID",
 		},
+		{
+			name: "more LSP entries than one TLV holds",
+			build: func() (isis.TLV, error) {
+				return isis.LSPEntriesTLV(slices.Repeat([]isis.LSPEntry{{
+					ID: isis.LSPID{
+						SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+					},
+				}}, 16))
+			},
+			err: "isis: 16 LSP entries need 256 octets, over the wire's 255",
+		},
+		{
+			name: "LSP entry with a fractional remaining lifetime",
+			build: func() (isis.TLV, error) {
+				return isis.LSPEntriesTLV([]isis.LSPEntry{{
+					RemainingLifetime: 1500 * time.Millisecond,
+					ID: isis.LSPID{
+						SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+					},
+				}})
+			},
+			err: "isis: remaining lifetime must be 0 to 65535 whole seconds: 1.5s",
+		},
+		{
+			name: "LSP entry with a remaining lifetime over the wire's 16 bits",
+			build: func() (isis.TLV, error) {
+				return isis.LSPEntriesTLV([]isis.LSPEntry{{
+					RemainingLifetime: 65536 * time.Second,
+					ID: isis.LSPID{
+						SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+					},
+				}})
+			},
+			err: "isis: remaining lifetime must be 0 to 65535 whole seconds: 18h12m16s",
+		},
+		{
+			name: "LSP entry with the zero system ID",
+			build: func() (isis.TLV, error) {
+				return isis.LSPEntriesTLV([]isis.LSPEntry{{RemainingLifetime: 1200 * time.Second}})
+			},
+			err: "isis: LSP entry system ID must be nonzero",
+		},
 	}
 
 	for _, tt := range tests {
@@ -699,6 +795,32 @@ func TestTLVParseRejects(t *testing.T) {
 			},
 			parse: func(tlv isis.TLV) error { _, err := tlv.ThreeWayAdjacency(); return err },
 			err:   "isis: Point-to-Point Three-Way Adjacency names the zero neighbor system ID",
+		},
+		{
+			name:  "LSP entries on the wrong code point",
+			tlv:   isis.TLV{Type: isis.TLVPadding},
+			parse: func(tlv isis.TLV) error { _, err := tlv.LSPEntries(); return err },
+			err:   "isis: TLV is Padding, not LSP Entries",
+		},
+		{
+			// FRR's unpack_item_lsp_entry fails the whole PDU on a short
+			// trailing entry too.
+			name: "partial LSP entry",
+			tlv: isis.TLV{
+				Type:  isis.TLVLSPEntries,
+				Value: make([]byte, 17),
+			},
+			parse: func(tlv isis.TLV) error { _, err := tlv.LSPEntries(); return err },
+			err:   "isis: LSP Entries is 17 octets, not a whole number of 16 octet entries",
+		},
+		{
+			name: "LSP entry with the zero system ID",
+			tlv: isis.TLV{
+				Type:  isis.TLVLSPEntries,
+				Value: make([]byte, 16),
+			},
+			parse: func(tlv isis.TLV) error { _, err := tlv.LSPEntries(); return err },
+			err:   "isis: LSP entry system ID must be nonzero",
 		},
 	}
 
@@ -854,6 +976,12 @@ func FuzzTypedTLVs(f *testing.F) {
 
 	f.Add([]byte{})
 
+	// Two LSP entries, the second a request carrying zeros.
+	f.Add([]byte{
+		0x04, 0xb0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 7, 0xbe, 0xef,
+		0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+	})
+
 	// An IPv4 mapped IPv6 address, which the parser refuses.
 	f.Add(netip.MustParseAddr("::ffff:192.0.2.1").AsSlice())
 
@@ -909,6 +1037,12 @@ func FuzzTypedTLVs(f *testing.F) {
 
 				return v
 			},
+		})
+
+		fuzzTypedTLV(t, b, typedTLV[[]isis.LSPEntry]{
+			Type:  isis.TLVLSPEntries,
+			Parse: isis.TLV.LSPEntries,
+			Build: isis.LSPEntriesTLV,
 		})
 
 		fuzzTypedTLV(t, b, typedTLV[isis.Authentication]{

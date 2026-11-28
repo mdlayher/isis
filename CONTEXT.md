@@ -84,6 +84,22 @@ Every LSP an Instance holds for one Level, and the sole input to that
 Level's route computation.
 _Avoid_: RIB, table
 
+**CSNP**:
+A complete sequence numbers PDU: a summary of every LSP its sender holds
+in one range of LSP IDs, from which a neighbor learns which LSPs either
+side lacks.
+_Avoid_: database description
+
+**PSNP**:
+A partial sequence numbers PDU: a summary of particular LSPs, which
+acknowledges LSPs flooded on a point to point link and requests LSPs its
+sender lacks.
+_Avoid_: LSP request, ack
+
+**LSP entry**:
+One LSP's summary in a CSNP or PSNP: its LSP ID, sequence number,
+checksum, and remaining lifetime.
+
 **Topology**:
 One multi-topology ID, with its own reachability TLVs and its own
 computed result. Topology 0 carries IPv4 and topology 2 carries IPv6.

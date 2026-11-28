@@ -136,24 +136,8 @@ func ParsePointToPointHello(b []byte) (*PointToPointHello, error) {
 		return nil, fmt.Errorf("isis: hello holding time must be nonzero")
 	}
 
-	// The first walk validates and counts, so the slice is allocated once.
-	// A hello without TLVs leaves it nil.
-	tlvs := b[hdr.Type.fixedHeaderLen():n]
-
-	var count int
-	for _, err := range TLVs(tlvs) {
-		if err != nil {
-			return nil, err
-		}
-
-		count++
-	}
-
-	if count > 0 {
-		h.TLVs = make([]TLV, 0, count)
-		for tlv := range TLVs(tlvs) {
-			h.TLVs = append(h.TLVs, tlv)
-		}
+	if h.TLVs, err = parseTLVs(b[hdr.Type.fixedHeaderLen():n]); err != nil {
+		return nil, err
 	}
 
 	return h, nil

@@ -3,10 +3,7 @@ package isis_test
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -713,17 +710,7 @@ func FuzzParseLSP(f *testing.F) {
 func frrLSP(tb testing.TB) []byte {
 	tb.Helper()
 
-	s, err := os.ReadFile("testdata/frr-l2-lsp.hex")
-	if err != nil {
-		tb.Fatalf("failed to read capture: %v", err)
-	}
-
-	b, err := hex.DecodeString(strings.TrimSpace(string(s)))
-	if err != nil {
-		tb.Fatalf("failed to decode capture: %v", err)
-	}
-
-	return b
+	return hexFixture(tb, "testdata/frr-l2-lsp.hex")
 }
 
 // lspFixture builds a Level 2 LSP from 0000.0000.0001 with some flags

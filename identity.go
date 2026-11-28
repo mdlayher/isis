@@ -1,6 +1,8 @@
 package isis
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -66,6 +68,22 @@ func ParseLSPID(b []byte) (LSPID, error) {
 		Pseudonode: b[6],
 		Fragment:   b[7],
 	}, nil
+}
+
+// Compare returns an integer comparing l and o: -1 if l orders before o,
+// 0 if they are equal, and 1 if l orders after o. LSPIDs order as their
+// wire forms compare octet by octet: by SystemID, then Pseudonode, then
+// Fragment. A sequence numbers PDU's range is drawn in this order, so
+// the zero LSPID orders first and the LSPID of all ones octets last.
+func (l LSPID) Compare(o LSPID) int {
+	if c := bytes.Compare(l.SystemID[:], o.SystemID[:]); c != 0 {
+		return c
+	}
+
+	return cmp.Or(
+		cmp.Compare(l.Pseudonode, o.Pseudonode),
+		cmp.Compare(l.Fragment, o.Fragment),
+	)
 }
 
 // An SNPA, a subnetwork point of attachment, is a neighbor's link layer

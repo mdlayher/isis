@@ -1,6 +1,7 @@
 package isis_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/mdlayher/isis"
@@ -266,6 +267,146 @@ func TestParseLSPIDRejects(t *testing.T) {
 
 			if got := err.Error(); got != tt.err {
 				t.Fatalf("unexpected error: want %q, got %q", tt.err, got)
+			}
+		})
+	}
+}
+
+func TestLSPIDCompare(t *testing.T) {
+	t.Parallel()
+
+	// Each case is a pair with a before b, or equal when want is zero.
+	// The order is the wire forms' octet by octet, so a field compares
+	// only when every field before it is equal.
+	tests := []struct {
+		name string
+		a, b isis.LSPID
+		want int
+	}{
+		{
+			name: "both zero",
+			want: 0,
+		},
+		{
+			name: "equal",
+			a: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 2,
+				Fragment:   3,
+			},
+			b: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 2,
+				Fragment:   3,
+			},
+			want: 0,
+		},
+		{
+			name: "system ID differs in its first octet",
+			a: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 2},
+			},
+			b: isis.LSPID{
+				SystemID: isis.SystemID{1, 0, 0, 0, 0, 1},
+			},
+			want: -1,
+		},
+		{
+			name: "system ID differs in its last octet",
+			a: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+			},
+			b: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 2},
+			},
+			want: -1,
+		},
+		{
+			name: "system ID before pseudonode and fragment",
+			a: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 0xff,
+				Fragment:   0xff,
+			},
+			b: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 2},
+			},
+			want: -1,
+		},
+		{
+			name: "pseudonode differs",
+			a: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 1,
+			},
+			b: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 2,
+			},
+			want: -1,
+		},
+		{
+			name: "pseudonode before fragment",
+			a: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 1,
+				Fragment:   0xff,
+			},
+			b: isis.LSPID{
+				SystemID:   isis.SystemID{0, 0, 0, 0, 0, 1},
+				Pseudonode: 2,
+			},
+			want: -1,
+		},
+		{
+			name: "fragment differs",
+			a: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+				Fragment: 1,
+			},
+			b: isis.LSPID{
+				SystemID: isis.SystemID{0, 0, 0, 0, 0, 1},
+				Fragment: 2,
+			},
+			want: -1,
+		},
+		{
+			// The bounds of a CSNP describing a whole database.
+			name: "zero before all ones",
+			b: isis.LSPID{
+				SystemID:   isis.SystemID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+				Pseudonode: 0xff,
+				Fragment:   0xff,
+			},
+			want: -1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := tt.a.Compare(tt.b); got != tt.want {
+				t.Fatalf("unexpected %s compared to %s: want %d, got %d", tt.a, tt.b, tt.want, got)
+			}
+
+			if got := tt.b.Compare(tt.a); got != -tt.want {
+				t.Fatalf("unexpected %s compared to %s: want %d, got %d", tt.b, tt.a, -tt.want, got)
+			}
+
+			// The order is the wire forms' order, as documented.
+			wa, err := tt.a.AppendBinary(nil)
+			if err != nil {
+				t.Fatalf("failed to append LSP ID: %v", err)
+			}
+
+			wb, err := tt.b.AppendBinary(nil)
+			if err != nil {
+				t.Fatalf("failed to append LSP ID: %v", err)
+			}
+
+			if got := bytes.Compare(wa, wb); got != tt.want {
+				t.Fatalf("unexpected wire order of %x and %x: want %d, got %d", wa, wb, tt.want, got)
 			}
 		})
 	}

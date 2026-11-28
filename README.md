@@ -11,8 +11,10 @@ it:
 
 - The codec: the common `Header`, the `PointToPointHello`, the `LSP` with its
   Fletcher checksum and `ErrChecksum` for one which does not verify, the
-  `TLVs` walk, and the typed TLV constructors and parsers, such as
-  `AreaAddressesTLV` and `TLV.AreaAddresses`, with their binary encoding.
+  sequence numbers PDUs `CSNP` and `PSNP` with the `LSPEntry` values their
+  `LSPEntriesTLV` carries, the `TLVs` walk, and the typed TLV constructors
+  and parsers, such as `AreaAddressesTLV` and `TLV.AreaAddresses`, with their
+  binary encoding.
 - `Transport` carries PDUs between one Circuit and the link it attaches to,
   with `ErrDropped` for a frame an implementation discards or a read its
   link going down interrupts. `ListenEthernet` opens the Ethernet
@@ -50,9 +52,12 @@ another implementation:
 
 - Codec tests encode and parse a hello assembled octet by octet from
   ISO 10589 and the RFCs defining its TLVs, requiring a byte-for-byte round
-  trip, and decode an LSP captured from FRRouting, verifying its checksum.
-- Fuzz targets cover hello and LSP parsing, the TLV walk, the typed TLV
-  parsers, and the HMAC-MD5 digest.
+  trip, and decode an LSP captured from FRRouting, verifying its checksum,
+  and a CSNP and a PSNP captured from FRRouting, re-encoding each byte for
+  byte. The PSNP is FRRouting's request for an LSP that a CSNP built by this
+  package described.
+- Fuzz targets cover hello, LSP, CSNP, and PSNP parsing, the TLV walk, the
+  typed TLV parsers, and the HMAC-MD5 digest.
 - `Transport` conformance tests run against an in-memory link, and the
   Ethernet packet filter runs in a software BPF machine.
 - An interoperability suite behind the `interop` build tag runs FRRouting's

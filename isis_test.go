@@ -1,8 +1,11 @@
 package isis_test
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -41,4 +44,22 @@ func stringsOf[T fmt.Stringer](vs []T) []string {
 	}
 
 	return out
+}
+
+// hexFixture returns the capture stored as hexadecimal in the named file,
+// a fresh copy for the caller to mutate.
+func hexFixture(tb testing.TB, name string) []byte {
+	tb.Helper()
+
+	s, err := os.ReadFile(name)
+	if err != nil {
+		tb.Fatalf("failed to read capture: %v", err)
+	}
+
+	b, err := hex.DecodeString(strings.TrimSpace(string(s)))
+	if err != nil {
+		tb.Fatalf("failed to decode capture: %v", err)
+	}
+
+	return b
 }
