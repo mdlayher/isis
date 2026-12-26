@@ -61,28 +61,77 @@ func (v lspVerdict) String() string {
 	}
 }
 
+// The lifetimes of ISO 10589 clause 7.3.21 which age an lsdb.
+const (
+	// maxAge is the remaining lifetime an originator gives an LSP, and how
+	// long an lsdb keeps a purge it makes on a conflict, as ISO 10589
+	// clause 7.3.16.4 keeps a purge a system initiates on an LSP which
+	// had not expired.
+	maxAge = 1200 * time.Second
+
+	// zeroAgeLifetime is how long an lsdb keeps an LSP it expired, or a
+	// purge it received and stored.
+	zeroAgeLifetime = 60 * time.Second
+)
+
 // A storedLSP is one LSP an lsdb holds. Storing a newer copy or purging
-// one replaces the storedLSP instead of editing it.
+// one replaces the storedLSP instead of editing it. The one exception is
+// the remaining lifetime field of raw, which octets rewrites in place.
 type storedLSP struct {
 	// raw is the lsdb's own copy of the LSP's octets, exactly one PDU
 	// long. An LSP is relayed byte for byte, so these octets, not a
 	// re-encoding of lsp, are what goes out to a neighbor.
 	raw []byte
 
-	// lsp is raw parsed, its TLVs aliasing raw.
+	// lsp is raw parsed, its TLVs aliasing raw. Its RemainingLifetime is
+	// the one received, whatever raw reads since.
 	lsp *LSP
 
 	// expires is the instant the LSP's remaining lifetime runs out,
-	// computed when it was stored.
+	// computed when it was stored. For a purge it is the instant the
+	// purge was stored or made.
 	expires time.Time
+
+	// due is the instant at which expire acts on the entry. A live LSP
+	// expires one second before its remaining lifetime runs out, the
+	// first instant less than a whole second is left to send, and a purge
+	// is deleted at the end of the period the lsdb keeps it.
+	due time.Time
+}
+
+// octets returns the octets to send of the LSP s holds at time now: the
+// lsdb's own copy, with the remaining lifetime field written in place.
+// ISO 10589 clause 7.3.16.3 requires the remaining lifetime to have
+// dropped by at least one before an LSP is passed on, so a second counts
+// as spent the moment it starts: the field reads the time left rounded up
+// to whole seconds, less one. That holds at the instant the LSP was
+// stored too, which reads one less than it arrived with. A purge reads
+// zero. The checksum does not cover the remaining lifetime, so it still
+// verifies.
+//
+// The slice is raw itself, so sending costs no allocation. It is valid
+// until the next call into the lsdb or into s, either of which may
+// rewrite or replace it.
+func (s *storedLSP) octets(now time.Time) []byte {
+	if s.lsp.RemainingLifetime == 0 {
+		return s.raw
+	}
+
+	// A live LSP reads at least one second until its deadline, when
+	// expire purges it. One at or past its deadline, which only an owner
+	// that has not yet called expire can hold, reads one rather than zero,
+	// since zero would make it a purge.
+	left := max((s.expires.Sub(now)-1*time.Nanosecond)/time.Second, 1)
+	binary.BigEndian.PutUint16(s.raw[lspRemainingLifetimeOff:], uint16(left))
+	return s.raw
 }
 
 // purged returns s stripped to a purge at time now, as ISO 10589 clause
 // 7.3.16.2 does on a checksum conflict and clause 7.3.16.4 on expiry:
 // only the fixed header remains, with zero remaining lifetime, and the
-// checksum is left in place. The octets are a new copy, so s is
-// unchanged.
-func (s *storedLSP) purged(now time.Time) *storedLSP {
+// checksum is left in place. The lsdb keeps the purge for keep from now.
+// The octets are a new copy, so s is unchanged.
+func (s *storedLSP) purged(now time.Time, keep time.Duration) *storedLSP {
 	// Both levels' LSPs share one fixed header length.
 	raw := slices.Clone(s.raw[:PDUL1LinkState.fixedHeaderLen()])
 	binary.BigEndian.PutUint16(raw[headerLen:], uint16(len(raw)))
@@ -96,6 +145,7 @@ func (s *storedLSP) purged(now time.Time) *storedLSP {
 		raw:     raw,
 		lsp:     &lsp,
 		expires: now,
+		due:     now.Add(keep),
 	}
 }
 
@@ -106,15 +156,24 @@ func (s *storedLSP) purged(now time.Time) *storedLSP {
 //
 // An lsdb is not safe for concurrent use. Its owner calls it from one
 // goroutine, and passes the current time to every method which takes it.
+// Once the instant nextDeadline reports has come, the owner calls expire
+// before any other method, so none of them finds an entry past its
+// deadline.
 type lsdb struct {
 	level Level
 
 	// lsps holds one storedLSP per LSPID, and ids every LSPID in lsps in
 	// ascending order, for iteration and ranges. Only insert adds an
-	// LSPID, so the two always hold the same set; replacing the copy
-	// held of an LSPID already present changes lsps alone.
+	// LSPID and only expire deletes one, each from both, so the two
+	// always hold the same set; replacing the copy held of an LSPID
+	// already present changes lsps alone.
 	lsps map[LSPID]*storedLSP
 	ids  []LSPID
+
+	// next is the earliest deadline of any entry, or the zero time when
+	// the lsdb is empty. Every change to lsps keeps it exact, so the
+	// owner never wakes at an instant when expire has nothing to do.
+	next time.Time
 }
 
 // newLSDB returns an empty lsdb for level, which must be exactly one of
@@ -134,8 +193,10 @@ func newLSDB(level Level) (*lsdb, error) {
 // offer compares l, received at time now and parsed from b, to the copy
 // the lsdb holds, and stores it when the verdict is lspNewer. On
 // lspConflict, the copy held is stripped to a purge with zero remaining
-// lifetime for the caller to flood. A purge the lsdb holds no copy of is
-// lspNotHeld and is not stored, as ISO 10589 clause 7.3.16.4 a requires.
+// lifetime for the caller to flood, which the lsdb keeps for maxAge. A
+// purge stored on lspNewer is kept for zeroAgeLifetime. A purge the lsdb
+// holds no copy of is lspNotHeld and is not stored, as ISO 10589 clause
+// 7.3.16.4 a requires.
 //
 // The storedLSP is the copy the lsdb holds once the offer is done, or nil
 // when it holds none: the received LSP when it was stored, the purge on
@@ -148,6 +209,10 @@ func newLSDB(level Level) (*lsdb, error) {
 // rule which rejects it. An LSP of the other level is an error, as is
 // sequence number zero, which ISO 10589 clause 7.3.16 reserves as lower
 // than any an originator sends.
+//
+// offer judges the copy held as it is stored, so the owner calls expire
+// first once nextDeadline has come: a live copy past its deadline would
+// otherwise compare as live, not as the purge it is about to become.
 func (db *lsdb) offer(now time.Time, l *LSP, b []byte) (lspVerdict, *storedLSP, error) {
 	if l.Level != db.level {
 		return 0, nil, fmt.Errorf("isis: %s LSP %s offered to the %s LSDB", l.Level, l.ID, db.level)
@@ -180,10 +245,9 @@ func (db *lsdb) offer(now time.Time, l *LSP, b []byte) (lspVerdict, *storedLSP, 
 			return 0, nil, err
 		}
 
-		// l.ID is held, so replacing it changes the map alone.
-		db.lsps[l.ID] = s
+		db.replace(l.ID, s)
 	case lspConflict:
-		db.lsps[l.ID] = held.purged(now)
+		db.replace(l.ID, held.purged(now, maxAge))
 	}
 
 	return v, db.lsps[l.ID], nil
@@ -191,12 +255,12 @@ func (db *lsdb) offer(now time.Time, l *LSP, b []byte) (lspVerdict, *storedLSP, 
 
 // compare reports how e, an LSP entry from a sequence numbers PDU,
 // relates to the copy the lsdb holds, under the rules offer applies, and
-// returns that copy. It takes the current time, which it does not yet
-// use, so its signature does not change when aging lands. It stores nothing, and
-// lspConflict leaves the copy held as it is. An entry for an LSP the
-// lsdb does not hold is lspNotHeld, whatever its fields. Sequence number
-// zero is how a neighbor requests an LSP, and is lspOlder than any copy
-// held.
+// returns that copy. It takes the current time as offer does and needs
+// none, since the owner calls expire first once nextDeadline has come,
+// as it does for offer. It stores nothing, and lspConflict leaves the
+// copy held as it is. An entry for an LSP the lsdb does not hold is
+// lspNotHeld, whatever its fields. Sequence number zero is how a neighbor
+// requests an LSP, and is lspOlder than any copy held.
 func (db *lsdb) compare(_ time.Time, e LSPEntry) (lspVerdict, *storedLSP) {
 	s := db.lookup(e.ID)
 	if s == nil {
@@ -245,6 +309,95 @@ func (db *lsdb) insert(id LSPID, s *storedLSP) {
 	i, _ := slices.BinarySearchFunc(db.ids, id, LSPID.Compare)
 	db.ids = slices.Insert(db.ids, i, id)
 	db.lsps[id] = s
+
+	if db.next.IsZero() || s.due.Before(db.next) {
+		db.next = s.due
+	}
+}
+
+// replace stores s under id, an LSPID the lsdb holds, in place of the
+// copy held, which changes lsps alone. When the copy held had the
+// earliest deadline and s does not, replace finds the earliest again
+// among every entry.
+func (db *lsdb) replace(id LSPID, s *storedLSP) {
+	held := db.lsps[id]
+	db.lsps[id] = s
+
+	switch {
+	case s.due.Before(db.next):
+		db.next = s.due
+	case held.due.Equal(db.next) && !s.due.Equal(db.next):
+		db.next = db.earliest()
+	}
+}
+
+// earliest returns the earliest deadline of any entry, or the zero time
+// when the lsdb is empty, by visiting every entry.
+func (db *lsdb) earliest() time.Time {
+	var next time.Time
+	for _, s := range db.lsps {
+		if next.IsZero() || s.due.Before(next) {
+			next = s.due
+		}
+	}
+
+	return next
+}
+
+// expire acts at time now on every entry whose deadline has come, and
+// returns the purges it made, in ascending LSPID order, for the caller to
+// flood on every Circuit.
+//
+// A live LSP with less than a whole second left is expired as ISO 10589
+// clause 7.3.16.4 requires: purged replaces it, and the lsdb keeps the
+// purge for zeroAgeLifetime from now. A purge whose period has ended is
+// deleted, which expire does not report, since nothing is flooded for it.
+// A purge expire makes is never deleted by the same call.
+//
+// expire does nothing before the instant nextDeadline reports. From
+// then, it visits every entry once.
+func (db *lsdb) expire(now time.Time) []*storedLSP {
+	if db.next.IsZero() || now.Before(db.next) {
+		return nil
+	}
+
+	var (
+		expired []*storedLSP
+		next    time.Time
+	)
+
+	// Deleting compacts ids in place: each LSPID kept is written back at
+	// or before the index it was read from.
+	ids := db.ids[:0]
+	for _, id := range db.ids {
+		s := db.lsps[id]
+		if !now.Before(s.due) {
+			if s.lsp.RemainingLifetime == 0 {
+				delete(db.lsps, id)
+				continue
+			}
+
+			s = s.purged(now, zeroAgeLifetime)
+			db.lsps[id] = s
+			expired = append(expired, s)
+		}
+
+		ids = append(ids, id)
+		if next.IsZero() || s.due.Before(next) {
+			next = s.due
+		}
+	}
+
+	db.ids = ids
+	db.next = next
+	return expired
+}
+
+// nextDeadline returns the earliest instant at which expire has something
+// to do, an expiry or a deletion, or false when the lsdb is empty. expire
+// called at that instant acts on at least one entry.
+func (db *lsdb) nextDeadline() (time.Time, bool) {
+	return db.next, !db.next.IsZero()
 }
 
 // newStoredLSP copies the one PDU at the start of b, an LSP received at
@@ -266,11 +419,18 @@ func newStoredLSP(now time.Time, b []byte) (*storedLSP, error) {
 		return nil, err
 	}
 
-	return &storedLSP{
+	s := &storedLSP{
 		raw:     raw,
 		lsp:     l,
 		expires: now.Add(l.RemainingLifetime),
-	}, nil
+		due:     now.Add(l.RemainingLifetime - 1*time.Second),
+	}
+
+	if l.RemainingLifetime == 0 {
+		s.due = now.Add(zeroAgeLifetime)
+	}
+
+	return s, nil
 }
 
 // compareLSP reports how a received LSP or LSP entry, with sequence
