@@ -84,6 +84,10 @@ Every LSP an Instance holds for one Level, and the sole input to that
 Level's route computation.
 _Avoid_: RIB, table
 
+**Purge**:
+An LSP with zero remaining lifetime, flooded so every holder discards
+the contents of the LSP it names.
+
 **CSNP**:
 A complete sequence numbers PDU: a summary of every LSP its sender holds
 in one range of LSP IDs, from which a neighbor learns which LSPs either
