@@ -93,6 +93,29 @@ func (t PDUType) fixedHeaderLen() int {
 	}
 }
 
+// isHello reports whether t is a hello of any kind.
+func (t PDUType) isHello() bool {
+	switch t {
+	case PDUL1LANHello, PDUL2LANHello, PDUPointToPointHello:
+		return true
+	default:
+		return false
+	}
+}
+
+// level returns the level a link state or sequence numbers PDU of this
+// type belongs to, or zero for a hello, which may carry either.
+func (t PDUType) level() Level {
+	switch t {
+	case PDUL1LinkState, PDUL1CompleteSequence, PDUL1PartialSequence:
+		return Level1
+	case PDUL2LinkState, PDUL2CompleteSequence, PDUL2PartialSequence:
+		return Level2
+	default:
+		return 0
+	}
+}
+
 // The offsets of a link state PDU's fields after the common header and
 // the PDU length, as laid out in ISO 10589 clause 9.8. RFC 5304 section 2
 // zeroes the remaining lifetime and the checksum before authenticating

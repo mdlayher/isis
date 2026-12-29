@@ -38,4 +38,7 @@ router isis lab
  is-type level-2-only
  metric-style wide
  hostname dynamic
+{{- if .LSPGenInterval}}
+ lsp-gen-interval {{.LSPGenInterval}}
+{{- end}}
 exit

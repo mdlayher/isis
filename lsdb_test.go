@@ -720,6 +720,12 @@ func Test_storedLSPOctets(t *testing.T) {
 				t.Fatalf("failed to offer: %v", err)
 			}
 
+			// The entry describing the LSP reads the remaining lifetime the
+			// octets carry.
+			if got := s.entry(t0.Add(tt.after)).RemainingLifetime; got != tt.want {
+				t.Fatalf("want entry remaining lifetime %q, got %q", tt.want, got)
+			}
+
 			got := s.octets(t0.Add(tt.after))
 			if &got[0] != &s.raw[0] || len(got) != len(s.raw) {
 				t.Fatal("octets did not return the stored copy")

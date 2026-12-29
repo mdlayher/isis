@@ -30,6 +30,15 @@ type InstanceConfig struct {
 // sharing the Instance's Identity. NewInstance builds one, AddCircuit adds
 // each Circuit, and Run runs them all.
 //
+// The Instance holds one link state database per level it runs, which
+// every Circuit on that level shares. Each Circuit hands the database the
+// LSPs its neighbor floods and the sequence numbers PDUs which summarize
+// what that neighbor holds, acknowledges each LSP it stores, and requests
+// each LSP a neighbor holds a newer copy of, so the database converges
+// with every neighbor's. LSDB returns a copy of one level's database.
+// The Instance originates no LSP, passes no LSP on from one Circuit to
+// another, and sends no CSNP.
+//
 // The Instance has one lifetime, so one Circuit's Transport failure ends
 // it. A link going down is not such a failure: it reads as ErrDropped, and
 // the adjacency expires on its holding time. Circuits which must fail
@@ -41,6 +50,16 @@ type Instance struct {
 	// usableC wakes Run on a SetUsable report from any of the Instance's
 	// Circuits, which all share it.
 	usableC chan struct{}
+
+	// flood is the Instance's flooding, which the goroutine running Run
+	// alone touches, and which every Circuit it adds shares.
+	flood *flooder
+
+	// lsdbC carries LSDB's requests to the goroutine running Run, which
+	// receives from it only while running. stopped is closed once Run is
+	// done serving them.
+	lsdbC   chan lsdbRequest
+	stopped chan struct{}
 
 	// mu guards started and circuits. circuits is fixed once started is
 	// set, so Run reads it without the lock from then on.
@@ -73,10 +92,20 @@ func NewInstance(c InstanceConfig) (*Instance, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 
+	log = log.With("system_id", c.SystemID.String())
+
+	flood, err := newFlooder(c.SystemID, c.Levels, log)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Instance{
 		cfg:     c,
-		log:     log.With("system_id", c.SystemID.String()),
+		log:     log,
 		usableC: make(chan struct{}, 1),
+		flood:   flood,
+		lsdbC:   make(chan lsdbRequest),
+		stopped: make(chan struct{}),
 	}, nil
 }
 
@@ -123,7 +152,7 @@ func (i *Instance) AddCircuit(t Transport, c CircuitConfig) (*Circuit, error) {
 		}
 	}
 
-	circuit, err := newCircuit(t, c, i.usableC)
+	circuit, err := newCircuit(t, c, i.usableC, i.flood)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +187,10 @@ func (e *readError) Error() string { return e.err.Error() }
 
 // Run runs every Circuit of the Instance until ctx is canceled or one
 // Circuit's Transport fails, as Circuit.Run runs one, on the goroutine
-// calling Run and one reader goroutine per Circuit.
+// calling Run and one reader goroutine per Circuit. The same goroutine
+// floods into the Instance's link state databases and ages them: an LSP
+// whose remaining lifetime runs out becomes a purge, and a purge is
+// deleted once the database has kept it long enough.
 //
 // Cancellation takes every Circuit down with its farewell hello. A
 // Transport failure ends the Instance: the failed Circuit shuts down
@@ -184,12 +216,9 @@ func (i *Instance) Run(ctx context.Context) error {
 		return errors.New("isis: instance is already running or has run")
 	}
 
-	i.log.Info("instance running", "levels", i.cfg.Levels, "circuits", len(i.circuits))
+	defer close(i.stopped)
 
-	if len(i.circuits) == 0 {
-		<-ctx.Done()
-		return ctx.Err()
-	}
+	i.log.Info("instance running", "levels", i.cfg.Levels, "circuits", len(i.circuits))
 
 	// The readers' context ends when the caller cancels or a reader fails,
 	// and only the first failure becomes its cause. Run returns only after
@@ -216,13 +245,26 @@ func (i *Instance) Run(ctx context.Context) error {
 		c.transmit(ctx, now)
 	}
 
-	t := time.NewTimer(i.nextDeadline().Sub(now))
+	// An Instance with no Circuits and an empty database has no deadline,
+	// so the timer starts stopped and only a deadline arms it.
+	t := time.NewTimer(0)
+	t.Stop()
 	defer t.Stop()
 
 	for {
+		if next, ok := i.nextDeadline(); ok {
+			t.Reset(next.Sub(now))
+		} else {
+			t.Stop()
+		}
+
 		// p names the Circuit whose reader it came from, and stays the
-		// zero value, which names none, unless a PDU woke the loop.
-		var p receivedPDU
+		// zero value, which names none, unless a PDU woke the loop. req
+		// stays nil unless LSDB woke it.
+		var (
+			p   receivedPDU
+			req *lsdbRequest
+		)
 
 		select {
 		case <-rctx.Done():
@@ -232,17 +274,92 @@ func (i *Instance) Run(ctx context.Context) error {
 		case <-i.usableC:
 			// A liveness report for some Circuit, which its step drains.
 		case p = <-pduC:
+		case r := <-i.lsdbC:
+			req = &r
 		}
 
-		// See Circuit.Run: one clock read per wakeup, and every Circuit
-		// runs whatever has come due before the Instance sleeps again.
+		// See Circuit.Run: one clock read per wakeup. Every database ages
+		// before anything else reads it, the PDU is taken in before any
+		// Circuit's due work, and every Circuit runs whatever has come due
+		// before the Instance sleeps again.
 		now = time.Now()
-		for _, c := range i.circuits {
-			c.step(ctx, now, p)
+		i.flood.expire(ctx, now)
+
+		if req != nil {
+			req.reply <- i.flood.snapshot(now, req.level)
 		}
 
-		t.Reset(i.nextDeadline().Sub(now))
+		for _, c := range i.circuits {
+			c.applyUsable(now)
+		}
+
+		if p.c != nil {
+			p.c.receive(ctx, now, p)
+		}
+
+		for _, c := range i.circuits {
+			c.runDue(ctx, now)
+		}
 	}
+}
+
+// An lsdbRequest is one LSDB call waiting for the goroutine running Run:
+// the level to copy, and where to send the copy, which has room for it so
+// the reply never blocks.
+type lsdbRequest struct {
+	level Level
+	reply chan []*LSP
+}
+
+// LSDB returns a copy of the Instance's link state database for level:
+// every LSP it holds, in ascending LSPID order, each with its remaining
+// lifetime as of the call. Each LSP, its TLVs included, is the caller's
+// own to keep and modify. A purge the database still keeps appears with a
+// zero remaining lifetime.
+//
+// LSDB is safe from any goroutine but a hook's. A hook runs on the
+// goroutine running the Instance, which is the one that serves the call,
+// so a call from a hook cannot be served and blocks until ctx ends.
+// LSDB returns an error when the Instance is not running, when level is
+// not one the Instance runs, and when ctx ends first.
+func (i *Instance) LSDB(ctx context.Context, level Level) ([]*LSP, error) {
+	if level != Level1 && level != Level2 {
+		return nil, fmt.Errorf("isis: level %d is neither Level 1 nor Level 2", uint8(level))
+	}
+
+	if !i.cfg.Levels.Has(level) {
+		return nil, fmt.Errorf("isis: instance does not run %s", level)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	i.mu.Lock()
+	started := i.started
+	i.mu.Unlock()
+
+	errNotRunning := errors.New("isis: instance is not running")
+	if !started {
+		return nil, errNotRunning
+	}
+
+	req := lsdbRequest{
+		level: level,
+		reply: make(chan []*LSP, 1),
+	}
+
+	select {
+	case i.lsdbC <- req:
+	case <-i.stopped:
+		return nil, errNotRunning
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	// The goroutine running the Instance replies in the wakeup which took
+	// the request, before it can stop, so the wait is bounded.
+	return <-req.reply, nil
 }
 
 // stop shuts every Circuit down once the readers' context rctx has ended
@@ -275,14 +392,15 @@ func (i *Instance) stop(ctx, rctx context.Context, wg *sync.WaitGroup) error {
 }
 
 // nextDeadline is when the Instance next has work to do: the earliest
-// deadline among its Circuits.
-func (i *Instance) nextDeadline() time.Time {
-	next := i.circuits[0].nextDeadline()
-	for _, c := range i.circuits[1:] {
-		if d := c.nextDeadline(); d.Before(next) {
-			next = d
+// deadline among its Circuits and its databases, or false when it has
+// none.
+func (i *Instance) nextDeadline() (time.Time, bool) {
+	next, ok := i.flood.nextDeadline()
+	for _, c := range i.circuits {
+		if d := c.nextDeadline(); !ok || d.Before(next) {
+			next, ok = d, true
 		}
 	}
 
-	return next
+	return next, ok
 }

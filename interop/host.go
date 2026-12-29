@@ -47,13 +47,20 @@ type hostConfig struct {
 	// MD5Key, if set, authenticates the Circuit's hellos with RFC 5304
 	// HMAC-MD5 under this key.
 	MD5Key string
+
+	// Instance runs the Circuit under an Instance, the Circuit's only
+	// one, rather than on its own, so it floods into the Instance's link
+	// state database.
+	Instance bool
 }
 
 // A host is the library's own end of the harness link: a packet socket on
-// the host end of the veth pair, one point to point Circuit over it, and
-// the channels its hooks feed.
+// the host end of the veth pair, one point to point Circuit over it, the
+// Instance running that Circuit when the host has one, and the channels
+// its hooks feed.
 type host struct {
 	c  *isis.Circuit
+	i  *isis.Instance
 	tr *isis.EthernetTransport
 	id isis.SystemID
 
@@ -70,8 +77,9 @@ type host struct {
 }
 
 // startHost opens a packet socket on the host end of f's veth pair and
-// runs a Circuit configured by cfg over it, torn down when t ends. ctx
-// bounds the wait for the veth's link-local address.
+// runs a Circuit configured by cfg over it, on its own or under an
+// Instance, torn down when t ends. ctx bounds the wait for the veth's
+// link-local address.
 func startHost(ctx context.Context, t *testing.T, f *frrtest.Instance, cfg hostConfig) *host {
 	t.Helper()
 
@@ -115,9 +123,7 @@ func startHost(ctx context.Context, t *testing.T, f *frrtest.Instance, cfg hostC
 		}
 	}
 
-	h.c, err = isis.NewCircuit(h.tr, isis.CircuitConfig{
-		SystemID:               id,
-		AreaAddresses:          []isis.AreaAddress{area},
+	ccfg := isis.CircuitConfig{
 		Levels:                 isis.Level2Only,
 		Type:                   isis.CircuitPointToPoint,
 		HelloInterval:          cfg.HelloInterval,
@@ -140,18 +146,72 @@ func startHost(ctx context.Context, t *testing.T, f *frrtest.Instance, cfg hostC
 			default:
 			}
 		},
-	})
-	if err != nil {
-		_ = h.tr.Close()
-		t.Fatalf("failed to build circuit: %v", err)
+	}
+
+	run := h.runCircuit
+	if cfg.Instance {
+		run = h.runInstance
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	h.cancel = cancel
-	h.wg.Go(func() { h.runC <- h.c.Run(ctx) })
+
+	if err := run(ctx, ccfg, isis.Identity{
+		SystemID:      id,
+		AreaAddresses: []isis.AreaAddress{area},
+	}); err != nil {
+		cancel()
+		if cerr := h.tr.Close(); cerr != nil {
+			t.Errorf("failed to close %s: %v", oracle.Host, cerr)
+		}
+
+		t.Fatalf("failed to build the host: %v", err)
+	}
 
 	t.Cleanup(func() { h.stop(t) })
 	return h
+}
+
+// runCircuit builds the host's Circuit from cfg and id and runs it on its
+// own until ctx ends.
+func (h *host) runCircuit(ctx context.Context, cfg isis.CircuitConfig, id isis.Identity) error {
+	cfg.Identity = id
+
+	c, err := isis.NewCircuit(h.tr, cfg)
+	if err != nil {
+		return err
+	}
+
+	h.c = c
+	h.start(ctx, c.Run)
+	return nil
+}
+
+// runInstance builds an Instance of id with the host's Circuit, built
+// from cfg, as its only Circuit, and runs it until ctx ends.
+func (h *host) runInstance(ctx context.Context, cfg isis.CircuitConfig, id isis.Identity) error {
+	i, err := isis.NewInstance(isis.InstanceConfig{
+		Identity: id,
+		Levels:   cfg.Levels,
+	})
+	if err != nil {
+		return err
+	}
+
+	c, err := i.AddCircuit(h.tr, cfg)
+	if err != nil {
+		return err
+	}
+
+	h.c, h.i = c, i
+	h.start(ctx, i.Run)
+	return nil
+}
+
+// start runs run, the host's Circuit's or Instance's, on a goroutine
+// which stop joins, until ctx ends.
+func (h *host) start(ctx context.Context, run func(ctx context.Context) error) {
+	h.wg.Go(func() { h.runC <- run(ctx) })
 }
 
 // stop cancels the Circuit and waits for Run to return, which closes the

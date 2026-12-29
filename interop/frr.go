@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/mdlayher/frrtest"
@@ -59,6 +62,12 @@ type frrConfig struct {
 	// MD5Password, if set, authenticates FRR's hellos with RFC 5304
 	// HMAC-MD5 under this interface password.
 	MD5Password string
+
+	// LSPGenInterval, if set, is FRR's lsp-gen-interval in seconds: the
+	// least time between two generations of its own LSP. FRR's default is
+	// thirty, which delays a configuration change made soon after the
+	// adjacency formed by up to as long.
+	LSPGenInterval int
 }
 
 // defaultFRRConfig is the configuration every scenario starts from.
@@ -256,4 +265,106 @@ func frrSNPA(t *testing.T, f *frrtest.Instance) isis.SNPA {
 	}
 
 	return isis.SNPA(mac)
+}
+
+// An frrDatabase is the slice of `show isis database json` this suite
+// reads: each level's LSPs, by FRR's name for each and its sequence
+// number and checksum, which FRR prints as hexadecimal strings.
+type frrDatabase struct {
+	Areas []struct {
+		Levels []struct {
+			ID   int `json:"id"`
+			LSPs []struct {
+				LSP struct {
+					ID string `json:"id"`
+				} `json:"lsp"`
+				SeqNumber string `json:"seqNumber"`
+				Checksum  string `json:"chksum"`
+			} `json:"lsps"`
+		} `json:"levels"`
+	} `json:"areas"`
+}
+
+// A dbEntry is one LSP of a database, in the terms both FRR's output and
+// an Instance's database can be put in: FRR's name for the LSP, with its
+// originator's dynamic hostname in place of the system ID where it has
+// one, and its sequence number and checksum.
+type dbEntry struct {
+	ID             string
+	SequenceNumber uint32
+	Checksum       uint16
+}
+
+// frrLSDB returns FRR's Level 2 database, sorted by name.
+func frrLSDB(t *testing.T, f *frrtest.Instance) []dbEntry {
+	t.Helper()
+
+	var db frrDatabase
+	if err := f.JSON(t, "show isis database json", &db); err != nil {
+		t.Fatalf("failed to read FRR's database: %v", err)
+	}
+
+	var out []dbEntry
+	for _, a := range db.Areas {
+		for _, l := range a.Levels {
+			if l.ID != 2 {
+				continue
+			}
+
+			for _, e := range l.LSPs {
+				seq, err := strconv.ParseUint(e.SeqNumber, 0, 32)
+				if err != nil {
+					t.Fatalf("failed to parse FRR's sequence number %q: %v", e.SeqNumber, err)
+				}
+
+				sum, err := strconv.ParseUint(e.Checksum, 0, 16)
+				if err != nil {
+					t.Fatalf("failed to parse FRR's checksum %q: %v", e.Checksum, err)
+				}
+
+				out = append(out, dbEntry{
+					ID:             e.LSP.ID,
+					SequenceNumber: uint32(seq),
+					Checksum:       uint16(sum),
+				})
+			}
+		}
+	}
+
+	slices.SortFunc(out, func(a, b dbEntry) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// dbEntries renders lsps, an Instance's database, as FRR names them,
+// sorted by name. FRR prints a system ID as the dynamic hostname it holds
+// for that system, at most 14 characters of it, and the system ID itself
+// when it holds none.
+func dbEntries(t *testing.T, lsps []*isis.LSP) []dbEntry {
+	t.Helper()
+
+	names := make(map[isis.SystemID]string)
+	for _, l := range lsps {
+		for _, tlv := range l.TLVs {
+			if tlv.Type == isis.TLVDynamicHostname {
+				names[l.ID.SystemID] = string(tlv.Value[:min(len(tlv.Value), 14)])
+			}
+		}
+	}
+
+	out := make([]dbEntry, 0, len(lsps))
+	for _, l := range lsps {
+		name, ok := names[l.ID.SystemID]
+		if !ok {
+			name = l.ID.SystemID.String()
+		}
+
+		out = append(out, dbEntry{
+			ID:             fmt.Sprintf("%s.%02x-%02x", name, l.ID.Pseudonode, l.ID.Fragment),
+			SequenceNumber: l.SequenceNumber,
+			Checksum:       l.Checksum,
+		})
+	}
+
+	slices.SortFunc(out, func(a, b dbEntry) int { return strings.Compare(a.ID, b.ID) })
+	return out
 }

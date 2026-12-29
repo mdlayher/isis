@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
@@ -450,10 +451,24 @@ var endC = end{
 func newInstance(t *testing.T) *isis.Instance {
 	t.Helper()
 
+	return newInstanceWith(t, instanceRigConfig{})
+}
+
+// newInstanceWith builds an Instance with endA's identity, running the
+// levels and logging to the logger cfg names.
+func newInstanceWith(t *testing.T, cfg instanceRigConfig) *isis.Instance {
+	t.Helper()
+
+	levels := cfg.Levels
+	if levels == 0 {
+		levels = isis.Level2Only
+	}
+
 	i, err := isis.NewInstance(isis.InstanceConfig{
 		SystemID:      endA.sys,
 		AreaAddresses: []isis.AreaAddress{mustAreaAddress(t, []byte{0x49, 0x00, 0x01})},
-		Levels:        isis.Level2Only,
+		Levels:        levels,
+		Logger:        cfg.Logger,
 	})
 	if err != nil {
 		t.Fatalf("failed to build instance: %v", err)
@@ -474,12 +489,34 @@ func managedConfig(t *testing.T, e end) isis.CircuitConfig {
 }
 
 // An instanceRig is an Instance under test as endA, with one Circuit per
-// link in local and each link's far end, a standalone node, at the same
-// index in far.
+// link in local and each link's far end at the same index in far: a
+// standalone node, or for a scripted rig, a node with no Circuit, whose
+// Transport the test plays the far end through.
 type instanceRig struct {
 	i          *isis.Instance
 	local, far []*node
+	scripted   bool
 	runner
+}
+
+// An instanceRigConfig shapes an Instance rig. The zero value is a
+// Level 2 Instance whose far ends run Circuits of their own.
+type instanceRigConfig struct {
+	// Levels is the set of levels the Instance and each of its Circuits
+	// run. Zero is Level 2 only. The far ends run Level 2 only whatever it
+	// is.
+	Levels isis.LevelSet
+
+	// Auth, if set, authenticates the hellos of every Circuit, local and
+	// far.
+	Auth *isis.AuthConfig
+
+	// Logger, if set, is the Instance's logger.
+	Logger *slog.Logger
+
+	// Scripted leaves every far end without a Circuit, for a test which
+	// sends the far end's PDUs itself.
+	Scripted bool
 }
 
 // newInstanceRig builds an Instance with one Circuit over an in-memory
@@ -488,24 +525,49 @@ type instanceRig struct {
 func newInstanceRig(t *testing.T, fars ...end) *instanceRig {
 	t.Helper()
 
-	r := &instanceRig{i: newInstance(t)}
+	return newInstanceRigWith(t, instanceRigConfig{}, fars...)
+}
+
+// newInstanceRigWith builds an Instance rig shaped by cfg, as
+// newInstanceRig does.
+func newInstanceRigWith(t *testing.T, cfg instanceRigConfig, fars ...end) *instanceRig {
+	t.Helper()
+
+	r := &instanceRig{
+		i:        newInstanceWith(t, cfg),
+		scripted: cfg.Scripted,
+	}
+
 	for k, e := range fars {
 		trA, trF := memLink(snpaA, snpaB, linkPDULength)
 
 		local := endA
 		local.id += uint32(k)
 
-		cfg := managedConfig(t, local)
-		n := hookNode(trA, &cfg)
+		lcfg := managedConfig(t, local)
+		if cfg.Levels != 0 {
+			lcfg.Levels = cfg.Levels
+		}
 
-		c, err := r.i.AddCircuit(trA, cfg)
+		lcfg.Auth = cfg.Auth
+		n := hookNode(trA, &lcfg)
+
+		c, err := r.i.AddCircuit(trA, lcfg)
 		if err != nil {
 			t.Fatalf("failed to add circuit: %v", err)
 		}
 
 		n.c = c
 		r.local = append(r.local, n)
-		r.far = append(r.far, newNode(t, trF, circuitConfig(t, e)))
+
+		if cfg.Scripted {
+			r.far = append(r.far, &node{tr: trF})
+			continue
+		}
+
+		fcfg := circuitConfig(t, e)
+		fcfg.Auth = cfg.Auth
+		r.far = append(r.far, newNode(t, trF, fcfg))
 	}
 
 	r.start(t, r.i.Run)
@@ -513,9 +575,13 @@ func newInstanceRig(t *testing.T, fars ...end) *instanceRig {
 	return r
 }
 
-// stopFar stops every far end.
+// stopFar stops every far end which runs a Circuit.
 func (r *instanceRig) stopFar(t *testing.T) {
 	t.Helper()
+
+	if r.scripted {
+		return
+	}
 
 	for _, n := range r.far {
 		n.stop(t)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/netip"
@@ -43,9 +44,9 @@ func (d Direction) String() string {
 // A PDUEvent reports one PDU crossing a Circuit, for audit and
 // diagnostics. Every PDU a Circuit sends or receives is reported once,
 // whatever its type, including a received PDU whose common header fails
-// validation or which fails authentication, and a sent PDU whose write
-// failed. A hello which could not be built never reaches the link and is
-// not reported.
+// validation, a received hello which fails authentication, and a sent PDU
+// whose write failed. A PDU which could not be built never reaches the
+// link and is not reported.
 type PDUEvent struct {
 	// Direction is which way the PDU crossed.
 	Direction Direction
@@ -65,7 +66,7 @@ type PDUEvent struct {
 	// Err is nil for a PDU which was received or written cleanly. On a
 	// received event it is otherwise why the Circuit drops the PDU: the
 	// error its common header failed validation with, or an error
-	// wrapping ErrAuthentication for a PDU which failed authentication.
+	// wrapping ErrAuthentication for a hello which failed authentication.
 	// On a sent event it is the Transport's write error, and the PDU may
 	// not have reached the link.
 	Err error
@@ -76,6 +77,11 @@ const (
 	// a Circuit (ISO 10589 clause 11.2). FRR's hello-interval defaults to
 	// the same three seconds.
 	defaultHelloInterval = 3 * time.Second
+
+	// partialSNPInterval is ISO 10589's partialSNPInterval, the pause
+	// between the PSNPs a point to point Circuit sends to acknowledge and
+	// request LSPs, jittered as the hello interval is.
+	partialSNPInterval = 2 * time.Second
 
 	// defaultHoldingMultiplier is ISISHoldingMultiplier: how many hello
 	// intervals of silence a neighbor waits before declaring this system
@@ -206,10 +212,17 @@ type CircuitConfig struct {
 	Padding PaddingMode
 
 	// Auth, if set, authenticates the Circuit's hellos: every hello sent
-	// carries the authentication TLV, and a received PDU which does not
+	// carries the authentication TLV, and a received hello which does not
 	// verify is reported to OnPDU with an error wrapping
 	// ErrAuthentication and dropped. A nil Auth sends no authentication
 	// TLV and accepts hellos whether or not they carry one.
+	//
+	// Auth is ISO 10589's circuit password, which covers hellos alone.
+	// Link state and sequence numbers PDUs fall under the area and domain
+	// passwords instead, which a Circuit does not hold: it sends them
+	// without an authentication TLV, and accepts them whether or not they
+	// carry one, as ISO 10589 clause 7.3.15 does when no such password is
+	// set.
 	Auth *AuthConfig
 
 	// OnAdjacency, if set, is called on each adjacency state change:
@@ -254,6 +267,11 @@ type usableReport struct {
 // one and Run runs it, or Instance.AddCircuit builds one which the
 // Instance runs.
 //
+// A Circuit an Instance runs also floods: it hands the LSPs and sequence
+// numbers PDUs its neighbor sends to the Instance's link state database,
+// and acknowledges and requests LSPs in the PSNPs it sends. A Circuit
+// running alone has no database, and drops those PDUs unread.
+//
 // The fields SetUsable reaches are guarded for any goroutine, a hook
 // included. Every other field is owned by the goroutine running the
 // Circuit, so a hook touches a Circuit only through SetUsable or by
@@ -289,22 +307,37 @@ type Circuit struct {
 	// wb is the reused transmit marshal buffer.
 	wb []byte
 
-	// authFailing is set from the first received PDU which fails
+	// authFailing is set from the first received hello which fails
 	// authentication until the next which verifies, so the start and the
 	// end of a run of failures each log once.
 	authFailing bool
+
+	// flood is the flooding of the Instance running the Circuit, or nil
+	// for a Circuit running alone.
+	flood *flooder
+
+	// psnp holds the entries of the next PSNP of each level, indexed by
+	// levelIndex and keyed by LSPID, so the last entry recorded for an
+	// LSP is the one sent. An entry may name an LSP the database has
+	// since deleted, which costs the neighbor one look up.
+	psnp [2]map[LSPID]LSPEntry
+
+	// psnpAt is when the pending PSNPs are due, or the zero time when no
+	// entry is pending. The first entry recorded arms it.
+	psnpAt time.Time
 }
 
 // NewCircuit validates the configuration and produces a Circuit over t.
 // Nothing runs until Run, and ownership of t passes only when Run is
 // called: a caller which never reaches Run closes t itself.
 func NewCircuit(t Transport, c CircuitConfig) (*Circuit, error) {
-	return newCircuit(t, c, make(chan struct{}, 1))
+	return newCircuit(t, c, make(chan struct{}, 1), nil)
 }
 
 // newCircuit is NewCircuit with the wakeup channel SetUsable signals
-// supplied by the Circuit's owner.
-func newCircuit(t Transport, c CircuitConfig, usableC chan struct{}) (*Circuit, error) {
+// supplied by the Circuit's owner, and the owning Instance's flooding,
+// which is nil for a Circuit running alone.
+func newCircuit(t Transport, c CircuitConfig, usableC chan struct{}, flood *flooder) (*Circuit, error) {
 	if t == nil {
 		return nil, errors.New("isis: a circuit needs a transport")
 	}
@@ -400,6 +433,7 @@ func newCircuit(t Transport, c CircuitConfig, usableC chan struct{}) (*Circuit, 
 		cfg:     c,
 		log:     log.With("system_id", c.SystemID.String(), "circuit", c.LocalCircuitID),
 		usableC: usableC,
+		flood:   flood,
 	}
 
 	// Build and prove the hello the Circuit sends, so a bad configuration
@@ -695,10 +729,11 @@ func (c *Circuit) applyUsable(now time.Time) {
 	}
 }
 
-// receive reports one PDU to the tap and applies a point to point hello
-// to the Circuit's adjacency at time now. A PDU which fails
-// authentication, when the Circuit authenticates, is reported and
-// dropped, as is every PDU other than a point to point hello.
+// receive reports one PDU to the tap at time now, applies a point to
+// point hello to the Circuit's adjacency, and hands an LSP or sequence
+// numbers PDU to the flooding of the Instance running the Circuit. A
+// hello which fails authentication, when the Circuit authenticates, is
+// reported and dropped, as is every other PDU.
 func (c *Circuit) receive(ctx context.Context, now time.Time, p receivedPDU) {
 	hdr, err := ParseHeader(p.pdu)
 	switch {
@@ -706,9 +741,9 @@ func (c *Circuit) receive(ctx context.Context, now time.Time, p receivedPDU) {
 		if c.log.Enabled(ctx, slog.LevelDebug) {
 			c.log.Debug("dropped PDU", "src", p.src, "err", err)
 		}
-	case c.cfg.Auth != nil:
-		// Authentication applies to every PDU type, so it comes before the
-		// dispatch on one, and the tap reports a PDU which fails it.
+	case c.cfg.Auth != nil && hdr.Type.isHello():
+		// The circuit password covers every hello type, so it comes before
+		// the dispatch on one, and the tap reports a hello which fails it.
 		if err = c.cfg.Auth.verify(p.pdu); err != nil {
 			c.authFailed(ctx, p.src, err)
 		} else {
@@ -728,15 +763,18 @@ func (c *Circuit) receive(ctx context.Context, now time.Time, p receivedPDU) {
 		return
 	}
 
-	if hdr.Type != PDUPointToPointHello {
-		return
+	switch hdr.Type {
+	case PDUPointToPointHello:
+		c.receiveHello(ctx, now, p)
+	case PDUL1LinkState, PDUL2LinkState:
+		c.receiveLSP(ctx, now, hdr.Type.level(), p)
+	case PDUL1CompleteSequence, PDUL2CompleteSequence, PDUL1PartialSequence, PDUL2PartialSequence:
+		c.receiveSNP(ctx, now, hdr.Type, p)
 	}
-
-	c.receiveHello(ctx, now, p)
 }
 
-// authFailed records a received PDU from src which failed authentication
-// with err. The first failure of a run logs at Warn, since it is almost
+// authFailed records a received hello from src which failed
+// authentication with err. The first failure of a run logs at Warn, since it is almost
 // always a misconfiguration an operator must fix, and the rest at Debug.
 func (c *Circuit) authFailed(ctx context.Context, src SNPA, err error) {
 	if !c.authFailing {
@@ -750,8 +788,8 @@ func (c *Circuit) authFailed(ctx context.Context, src SNPA, err error) {
 	}
 }
 
-// authPassed records a received PDU from src which verified, logging the
-// end of a run of failures.
+// authPassed records a received hello from src which verified, logging
+// the end of a run of failures.
 func (c *Circuit) authPassed(src SNPA) {
 	if c.authFailing {
 		c.authFailing = false
@@ -904,16 +942,250 @@ func (c *Circuit) receiveHello(ctx context.Context, now time.Time, p receivedPDU
 	}
 
 	if a.state != state {
+		// What the Circuit owes a neighbor it no longer holds Up is owed
+		// to nobody.
+		if a.state == AdjacencyUp {
+			c.clearFlooding()
+		}
+
 		a.state = state
 		c.adjacencyEvent(a, 0)
 	}
 }
 
+// receiveLSP hands one received LSP of level, at time now, to the
+// flooding of the Instance running the Circuit. It drops the LSP unless
+// the Circuit holds an Up adjacency at level, since a neighbor's hellos
+// are what admit its LSPs, and drops one which does not parse, including
+// one whose checksum does not verify. It drops an LSP whose LSP ID
+// carries this system's own system ID too: ISO 10589 clause 7.3.15.1 c
+// and d answer one by originating, which this system does not do. A
+// Circuit running alone drops every LSP unread.
+func (c *Circuit) receiveLSP(ctx context.Context, now time.Time, level Level, p receivedPDU) {
+	if c.flood == nil {
+		return
+	}
+
+	if !c.upAt(level) {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped LSP: no adjacency Up at its level", "src", p.src, "level", level)
+		}
+
+		return
+	}
+
+	l, err := ParseLSP(p.pdu)
+	if err != nil {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped LSP", "src", p.src, "err", err)
+		}
+
+		return
+	}
+
+	if l.ID.SystemID == c.cfg.SystemID {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped LSP carrying this system's ID", "src", p.src, "lsp", l.ID.String(), "seq", l.SequenceNumber)
+		}
+
+		return
+	}
+
+	if err := c.flood.receiveLSP(now, c, l, p.pdu); err != nil {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped LSP", "src", p.src, "err", err)
+		}
+	}
+}
+
+// receiveSNP hands the LSP entries of one received sequence numbers PDU
+// of type typ, at time now, to the flooding of the Instance running the
+// Circuit. It drops the PDU unless the Circuit holds an Up adjacency at
+// its level, unless its source is that adjacency's neighbor, and when it
+// does not parse, its LSP entries TLVs included. A Circuit running alone
+// drops every sequence numbers PDU unread.
+func (c *Circuit) receiveSNP(ctx context.Context, now time.Time, typ PDUType, p receivedPDU) {
+	if c.flood == nil {
+		return
+	}
+
+	level := typ.level()
+	if !c.upAt(level) {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped sequence numbers PDU: no adjacency Up at its level", "src", p.src, "type", typ)
+		}
+
+		return
+	}
+
+	var (
+		source SystemID
+		tlvs   []TLV
+		err    error
+	)
+
+	switch typ {
+	case PDUL1CompleteSequence, PDUL2CompleteSequence:
+		var s *CSNP
+		if s, err = ParseCSNP(p.pdu); err == nil {
+			source, tlvs = s.SourceID, s.TLVs
+		}
+	default:
+		var s *PSNP
+		if s, err = ParsePSNP(p.pdu); err == nil {
+			source, tlvs = s.SourceID, s.TLVs
+		}
+	}
+
+	if err != nil {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped sequence numbers PDU", "src", p.src, "type", typ, "err", err)
+		}
+
+		return
+	}
+
+	if source != c.adj.neighbor {
+		if c.log.Enabled(ctx, slog.LevelDebug) {
+			c.log.Debug("dropped sequence numbers PDU from another system", "src", p.src, "type", typ, "source", source.String())
+		}
+
+		return
+	}
+
+	// Every TLV is parsed before any entry is acted on, so a PDU which
+	// fails to parse changes nothing.
+	var es []LSPEntry
+	for _, tlv := range tlvs {
+		if tlv.Type != TLVLSPEntries {
+			continue
+		}
+
+		tes, err := tlv.LSPEntries()
+		if err != nil {
+			if c.log.Enabled(ctx, slog.LevelDebug) {
+				c.log.Debug("dropped sequence numbers PDU", "src", p.src, "type", typ, "err", err)
+			}
+
+			return
+		}
+
+		es = append(es, tes...)
+	}
+
+	c.flood.receiveEntries(now, c, level, es)
+}
+
+// upAt reports whether the Circuit holds an Up adjacency usable at level.
+func (c *Circuit) upAt(level Level) bool {
+	a := c.adj
+	return a != nil && a.state == AdjacencyUp && a.levels.Has(level)
+}
+
+// queuePSNP records e at time now for the next PSNP of level, in place
+// of any entry for the same LSP, and arms the PSNP timer when nothing was
+// pending. The flooding of the Instance running the Circuit calls it.
+func (c *Circuit) queuePSNP(now time.Time, level Level, e LSPEntry) {
+	k := levelIndex(level)
+	if c.psnp[k] == nil {
+		c.psnp[k] = make(map[LSPID]LSPEntry)
+	}
+
+	c.psnp[k][e.ID] = e
+	if c.psnpAt.IsZero() {
+		c.psnpAt = now.Add(jittered(partialSNPInterval))
+	}
+}
+
+// clearFlooding forgets every entry pending for the next PSNPs and
+// disarms their timer, once the adjacency they were for has left Up.
+func (c *Circuit) clearFlooding() {
+	for _, set := range c.psnp {
+		clear(set)
+	}
+
+	c.psnpAt = time.Time{}
+}
+
+// sendPSNPs sends every pending entry, each level's in its own PSNPs,
+// and empties the sets. Entries for a level the adjacency is no longer
+// Up at are dropped unsent.
+func (c *Circuit) sendPSNPs(ctx context.Context) {
+	c.psnpAt = time.Time{}
+	for _, level := range []Level{Level1, Level2} {
+		set := c.psnp[levelIndex(level)]
+		if len(set) == 0 {
+			continue
+		}
+
+		// The order on the wire is ascending LSPID, so what a neighbor
+		// receives does not depend on how a map iterates.
+		es := slices.SortedFunc(maps.Values(set), func(a, b LSPEntry) int { return a.ID.Compare(b.ID) })
+		clear(set)
+
+		if c.upAt(level) {
+			c.sendPSNP(ctx, level, es)
+		}
+	}
+}
+
+// sendPSNP sends es as PSNPs of level, in order, each holding as many
+// LSP entries TLVs of up to 15 entries as fit the link's PDU size.
+func (c *Circuit) sendPSNP(ctx context.Context, level Level, es []LSPEntry) {
+	typ := PDUL1PartialSequence
+	if level == Level2 {
+		typ = PDUL2PartialSequence
+	}
+
+	for len(es) > 0 {
+		var tlvs []TLV
+		space := c.t.MaxPDULen() - typ.fixedHeaderLen()
+		for len(es) > 0 && space >= 2+lspEntryLen {
+			n := min(len(es), maxLSPEntries, (space-2)/lspEntryLen)
+			tlv, err := LSPEntriesTLV(es[:n])
+			if err != nil {
+				c.log.Error("failed to build PSNP", "err", err)
+				return
+			}
+
+			tlvs = append(tlvs, tlv)
+			es = es[n:]
+			space -= 2 + n*lspEntryLen
+		}
+
+		// NewCircuit proved a hello fits the link, and a PSNP of one entry
+		// is shorter than any hello, so this guards only the loop.
+		if len(tlvs) == 0 {
+			c.log.Error("link is too small for a PSNP", "max_pdu_len", c.t.MaxPDULen())
+			return
+		}
+
+		psnp := &PSNP{
+			Level:    level,
+			SourceID: c.cfg.SystemID,
+			TLVs:     tlvs,
+		}
+
+		b, err := psnp.AppendBinary(c.wb[:0])
+		if err != nil {
+			c.log.Error("failed to build PSNP", "err", err)
+			return
+		}
+
+		c.wb = b
+		c.write(ctx, typ, b)
+	}
+}
+
 // runDue expires the adjacency if its holding time has run out at time
-// now, then sends the hello if it has come due.
+// now, then sends the pending PSNPs and the hello if each has come due.
 func (c *Circuit) runDue(ctx context.Context, now time.Time) {
 	if a := c.adj; a != nil && !now.Before(a.expires) {
 		c.down(now, DownHoldingTimeExpired)
+	}
+
+	if !c.psnpAt.IsZero() && !now.Before(c.psnpAt) {
+		c.sendPSNPs(ctx)
 	}
 
 	if !now.Before(c.helloAt) {
@@ -922,13 +1194,19 @@ func (c *Circuit) runDue(ctx context.Context, now time.Time) {
 }
 
 // nextDeadline is when the Circuit next has work to do: the next hello,
-// or the adjacency's holding timer if that fires first.
+// the adjacency's holding timer, or the pending PSNPs, whichever comes
+// first.
 func (c *Circuit) nextDeadline() time.Time {
-	if a := c.adj; a != nil && a.expires.Before(c.helloAt) {
-		return a.expires
+	next := c.helloAt
+	if a := c.adj; a != nil && a.expires.Before(next) {
+		next = a.expires
 	}
 
-	return c.helloAt
+	if !c.psnpAt.IsZero() && c.psnpAt.Before(next) {
+		next = c.psnpAt
+	}
+
+	return next
 }
 
 // shutdown takes the adjacency down at time now and closes the Transport.
@@ -957,6 +1235,7 @@ func (c *Circuit) down(now time.Time, reason DownReason) {
 	}
 
 	c.adj = nil
+	c.clearFlooding()
 	if a.state == AdjacencyDown {
 		return
 	}
@@ -996,24 +1275,31 @@ func (c *Circuit) transmit(ctx context.Context, now time.Time) {
 	}
 
 	c.wb = b
+	c.write(ctx, PDUPointToPointHello, b)
+}
 
+// write sends b, one PDU of type typ, to the neighbor and reports it to
+// the tap. A write failure is reported and dropped, since every PDU a
+// Circuit sends is sent again or made moot by a later one, and a dead
+// Transport surfaces through the reader.
+func (c *Circuit) write(ctx context.Context, typ PDUType, b []byte) {
 	// RFC 5309 section 4.1 recommends AllISs for a point to point Circuit
 	// over a LAN.
 	dst := AllISs()
-	err = c.t.WritePDU(dst, b)
+	err := c.t.WritePDU(dst, b)
 	c.tap(PDUEvent{
 		Direction: DirectionSent,
 		SNPA:      dst,
 		Header: Header{
-			Type:            PDUPointToPointHello,
-			LengthIndicator: uint8(PDUPointToPointHello.fixedHeaderLen()),
+			Type:            typ,
+			LengthIndicator: uint8(typ.fixedHeaderLen()),
 		},
 		Raw: b,
 		Err: err,
 	})
 
 	if err != nil && c.log.Enabled(ctx, slog.LevelDebug) {
-		c.log.Debug("failed to write hello", "err", err)
+		c.log.Debug("failed to write PDU", "type", typ, "err", err)
 	}
 }
 

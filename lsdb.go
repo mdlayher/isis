@@ -99,15 +99,42 @@ type storedLSP struct {
 	due time.Time
 }
 
+// remainingLifetime returns the remaining lifetime of the LSP s holds at
+// time now, as this system reports it to a neighbor, in an LSP sent or an
+// LSP entry. ISO 10589 clause 7.3.16.3 requires the remaining lifetime to
+// have dropped by at least one before an LSP is passed on, so a second
+// counts as spent the moment it starts: the result is the time left
+// rounded up to whole seconds, less one. That holds at the instant the
+// LSP was stored too, which reads one less than it arrived with. A purge
+// reads zero.
+func (s *storedLSP) remainingLifetime(now time.Time) time.Duration {
+	if s.lsp.RemainingLifetime == 0 {
+		return 0
+	}
+
+	// A live LSP reads at least one second until its deadline, when
+	// expire purges it. One at or past its deadline, which only an owner
+	// that has not yet called expire can hold, reads one rather than zero,
+	// since zero would make it a purge.
+	left := max((s.expires.Sub(now)-1*time.Nanosecond)/time.Second, 1)
+	return left * time.Second
+}
+
+// entry returns the LSP entry which describes the LSP s holds at time
+// now, with its remaining lifetime as remainingLifetime reports it.
+func (s *storedLSP) entry(now time.Time) LSPEntry {
+	return LSPEntry{
+		RemainingLifetime: s.remainingLifetime(now),
+		ID:                s.lsp.ID,
+		SequenceNumber:    s.lsp.SequenceNumber,
+		Checksum:          s.lsp.Checksum,
+	}
+}
+
 // octets returns the octets to send of the LSP s holds at time now: the
-// lsdb's own copy, with the remaining lifetime field written in place.
-// ISO 10589 clause 7.3.16.3 requires the remaining lifetime to have
-// dropped by at least one before an LSP is passed on, so a second counts
-// as spent the moment it starts: the field reads the time left rounded up
-// to whole seconds, less one. That holds at the instant the LSP was
-// stored too, which reads one less than it arrived with. A purge reads
-// zero. The checksum does not cover the remaining lifetime, so it still
-// verifies.
+// lsdb's own copy, with the remaining lifetime field written in place as
+// remainingLifetime reports it. The checksum does not cover the remaining
+// lifetime, so it still verifies.
 //
 // The slice is raw itself, so sending costs no allocation. It is valid
 // until the next call into the lsdb or into s, either of which may
@@ -117,13 +144,25 @@ func (s *storedLSP) octets(now time.Time) []byte {
 		return s.raw
 	}
 
-	// A live LSP reads at least one second until its deadline, when
-	// expire purges it. One at or past its deadline, which only an owner
-	// that has not yet called expire can hold, reads one rather than zero,
-	// since zero would make it a purge.
-	left := max((s.expires.Sub(now)-1*time.Nanosecond)/time.Second, 1)
-	binary.BigEndian.PutUint16(s.raw[lspRemainingLifetimeOff:], uint16(left))
+	binary.BigEndian.PutUint16(s.raw[lspRemainingLifetimeOff:], uint16(s.remainingLifetime(now)/time.Second))
 	return s.raw
+}
+
+// snapshot returns a copy of the LSP s holds at time now, for a caller to
+// keep: its remaining lifetime as remainingLifetime reports it, and TLVs
+// whose values are its own rather than aliases of the lsdb's octets.
+func (s *storedLSP) snapshot(now time.Time) *LSP {
+	l := *s.lsp
+	l.RemainingLifetime = s.remainingLifetime(now)
+	l.TLVs = nil
+	for _, t := range s.lsp.TLVs {
+		l.TLVs = append(l.TLVs, TLV{
+			Type:  t.Type,
+			Value: slices.Clone(t.Value),
+		})
+	}
+
+	return &l
 }
 
 // purged returns s stripped to a purge at time now, as ISO 10589 clause

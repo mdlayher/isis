@@ -36,8 +36,9 @@ Level 1 adjacency requires one in common; a Level 2 adjacency does not.
 
 **Circuit**:
 One Instance's attachment to a single link, owning that link's hellos,
-its adjacencies, and its flooding flags. Broadcast or point to point. It
-runs a subset of its Instance's levels.
+its adjacencies, and its flooding state: what it owes its neighbor, and
+the acknowledgements and requests its next PSNP carries. Broadcast or
+point to point. It runs a subset of its Instance's levels.
 _Avoid_: interface, link, port
 
 **Link**:

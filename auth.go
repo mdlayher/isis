@@ -131,7 +131,7 @@ func (a Authentication) validate() error {
 var ErrAuthentication = errors.New("isis: authentication failed")
 
 // An AuthConfig is the authentication type and shared key with which a
-// Circuit signs the PDUs it sends and verifies those it receives.
+// Circuit signs the hellos it sends and verifies those it receives.
 //
 // HMAC-MD5 guards against misconfiguration and casual injection, not a
 // determined attacker: RFC 5304 section 5 describes its limits.
